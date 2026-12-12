@@ -155,6 +155,24 @@ class EngineSelectionTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "INVALID_RENDER_OPTIONS"):
                 self.render(fixture(1), render_options=options)
 
+    def test_root_containers_get_the_sandbox_and_shm_flags_a_desktop_needs(self):
+        calls = []
+
+        def shoot(command, **kwargs):
+            calls.append(list(command))
+            return mock.Mock(returncode=1)
+
+        binary, source = self.directory / "chrome", self.directory / "sheet.html"
+        source.write_text("x")
+        for euid, expected in ((0, True), (1000, False)):
+            with mock.patch.object(web.subprocess, "run", side_effect=shoot), \
+                    mock.patch.object(web.os, "geteuid", return_value=euid, create=True):
+                with self.assertRaisesRegex(RuntimeError, "BROWSER_SCREENSHOT_FAILED"):
+                    web._shoot(binary, source, self.directory / "out.png", self.directory / "profile", 540, 1200, 2)
+            self.assertEqual("--no-sandbox" in calls[-1], expected)
+            self.assertEqual("--disable-dev-shm-usage" in calls[-1], expected)
+        self.assertEqual(calls[1][:2], [str(binary), "--headless=new"])
+
     @unittest.skipIf(web.browser_path() is None, "no local headless browser binary")
     def test_real_browser_produces_one_retina_page_within_bounds(self):
         result = self.render(fixture(9), render_options={"engine": "auto", "cards": 5})

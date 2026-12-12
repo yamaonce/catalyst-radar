@@ -7,6 +7,7 @@ fetched, and no script runs, so untrusted headlines cannot reach the network or 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -134,6 +135,10 @@ def _shoot(binary: Path, source: Path, target: Path, profile: Path, css_width: i
                "--disable-remote-fonts", f"--force-device-scale-factor={scale}",
                f"--window-size={css_width},{css_height}", "--default-background-color=FF060D1F",
                f"--user-data-dir={profile}", f"--screenshot={target}", source.as_uri()]
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        # Chrome cannot build its user-namespace sandbox as root, and a small
+        # /dev/shm kills the renderer; both are container-only conditions.
+        command[1:1] = ["--no-sandbox", "--disable-dev-shm-usage"]
     try:
         finished = subprocess.run(command, capture_output=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError) as error:

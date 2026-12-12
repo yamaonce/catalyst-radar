@@ -103,6 +103,13 @@ def run_pipeline(root: Path, *, harvest: bool, send: bool = False, include_repor
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError) as error:
             manifest.update(status="FAILED", error=safe_failure(error), pages=[], delivery={"status": "NOT_ATTEMPTED"})
             code = 1
+            if send:
+                # A requested briefing that never renders must not fail silently in the owner's chat.
+                try:
+                    from .telegram import notify_failure
+                    manifest["failure_notice"] = notify_failure(root / "state", load_env(root / ".env", dict(os.environ)), manifest["error"])
+                except Exception as notice_error:
+                    manifest["failure_notice"] = {"status": "NOT_SENT", "reason": safe_failure(notice_error)}
         finally:
             manifest["finished_at"] = iso(datetime.now(timezone.utc))
             write_json(output_dir / "manifest.json", manifest)
@@ -193,7 +200,8 @@ def main(argv=None) -> int:
                               "browser_binary": str(browser) if browser else None,
                               "telegram_configured": bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID")),
                               "publishing_enabled": env.get("TELEGRAM_PUBLISH_ENABLED", "false").lower() == "true",
-                              "schedule_installed": False, "source_access": "Run collect to verify live source status."}, indent=2))
+                              "schedule_declared_in_config": bool(config.get("schedule", {}).get("enabled")),
+                              "source_access": "Run collect to verify live source status."}, indent=2))
         elif args.command == "telegram-check":
             from .telegram import check_destination
             result = check_destination(load_env(root / ".env", dict(os.environ)))
@@ -203,9 +211,12 @@ def main(argv=None) -> int:
             setup_telegram(root)
         elif args.command == "schedule":
             config = load_config(root)
-            print(json.dumps({"status": "NOT_INSTALLED", "requested_schedule": config["schedule"],
+            declared = bool(config["schedule"].get("enabled"))
+            print(json.dumps({"status": "DECLARED_ACTIVE_IN_CLOUD" if declared else "NOT_INSTALLED",
+                              "declared_by": "config.json; this process installs no scheduler, so read the cloud deployment for live state",
+                              "requested_schedule": config["schedule"],
                               "planned_source_fetches_per_day": len(config["source_ids"]) * config["schedule"]["max_runs_per_day"],
-                              "note": "Configuration is not a running schedule. Cloud setup requires uploaded code, secure Telegram credentials, durable delivery state and a verified cloud test. Qoder synthesis consumes credits; Python does not call a model. Local loop is not a cloud substitute."}, indent=2))
+                              "note": "A cloud deployment owns the timer, not this repository. Missing local state/delivery.json does not prove a cloud run failed: cloud delivery state is not durable, so verify against the intended Telegram chat. Qoder synthesis consumes credits; Python does not call a model. Local loop is not a cloud substitute."}, indent=2))
         elif args.command == "loop":
             if not 5 <= args.interval_minutes <= 1440 or not 1 <= args.runs <= 48:
                 raise FeedError("LOOP_REQUIRES_5_TO_1440_MINUTES_AND_1_TO_48_RUNS")

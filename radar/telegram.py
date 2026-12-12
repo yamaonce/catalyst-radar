@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import model, storage
@@ -21,6 +21,7 @@ from .net import tls_context
 
 PHOTO_LIMIT = 10_000_000
 DOCUMENT_LIMIT = 50_000_000
+NOTICE_COOLDOWN_SECONDS = 12 * 3600
 _sleep = time.sleep
 _HASH = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_KEYS = ("status", "run_id", "feed_id", "content_id", "output_dir", "pages", "report_path", "report_sha256",
@@ -88,7 +89,7 @@ class _HTTPTransport:
 
     def __call__(self, method, fields, file=None):
         # Never accept a feed URL, redirect, alternate API host, or method name.
-        if method not in {"getMe", "getChat", "sendPhoto", "sendDocument"}:
+        if method not in {"getMe", "getChat", "sendPhoto", "sendDocument", "sendMessage"}:
             raise _Reject("DELIVERY_UNKNOWN", "INVALID_API_METHOD")
         if file is None:
             data = urllib.parse.urlencode(fields).encode("utf-8")
@@ -478,3 +479,53 @@ def publish(feed: dict, manifest: dict, state_dir: Path, environ: dict, *, inclu
         return _result(error.status, error.reason)
     except Exception:
         return _result("STATE_ERROR", "DELIVERY_STATE_UNAVAILABLE_OWNER_REVIEW_REQUIRED")
+
+
+SGT = timezone(timedelta(hours=8))
+
+
+def _notice_text(reason, moment):
+    return ("CATALYST RADAR — NOT PUBLISHED\n"
+            f"No briefing reached this chat for {moment:%Y-%m-%d %H:%M} SGT.\n"
+            f"Stage failure: {reason}\n"
+            "Nothing was sent, so any briefing above this line is older than today.")
+
+
+def notify_failure(state_dir: Path, environ: dict, reason: str, *, transport=None) -> dict:
+    """Report a hard pipeline failure so silence never means the automation is broken."""
+    try:
+        if not isinstance(reason, str) or not re.fullmatch(r"[A-Z0-9_]{1,64}", reason):
+            return _result("NOT_SENT", "INVALID_NOTICE_REASON")
+        token, chat = _configuration(environ, sending=True)
+        state_dir = Path(state_dir).resolve()
+        path = state_dir / "notice.json"
+        with storage.run_lock(state_dir / "notice.lock"):
+            try:
+                prior = storage.read_json(path) if path.exists() else {}
+            except Exception:
+                prior = {}
+            at = prior.get("sent_at") if isinstance(prior, dict) else None
+            try:
+                elapsed = (_now() - model.timestamp(at)).total_seconds() if isinstance(at, str) else None
+            except Exception:
+                elapsed = None
+            if isinstance(prior, dict) and prior.get("reason") == reason and elapsed is not None and elapsed < NOTICE_COOLDOWN_SECONDS:
+                return _result("SKIPPED_COOLDOWN", "SAME_REASON_WITHIN_COOLDOWN")
+            sender = transport if transport is not None else _HTTPTransport(token)
+            verified = _verify(token, chat, sender)
+            if verified["status"] != "VERIFIED_READ_ONLY":
+                return verified
+            moment = _now().astimezone(SGT)
+            outcome = _call(sender, "sendMessage", {"chat_id": chat, "text": _notice_text(reason, moment)})
+            if outcome["status"] != "OK":
+                # An unresolved notice is never retried automatically; a later run reports its own state.
+                return _result(outcome["status"], outcome.get("reason"))
+            message = outcome["result"]
+            if not _positive_int(message.get("message_id")) or message.get("chat", {}).get("id") != chat:
+                return _result("DELIVERY_UNKNOWN", "NOTICE_RECEIPT_INCOMPLETE")
+            storage.write_json(path, {"reason": reason, "sent_at": model.iso(_now()), "message_id": message["message_id"]})
+            return _result("SENT", "NOTICE_DELIVERED", message_id=message["message_id"], stage_reason=reason)
+    except _Reject as error:
+        return _result(error.status, error.reason)
+    except Exception:
+        return _result("STATE_ERROR", "NOTICE_STATE_UNAVAILABLE")

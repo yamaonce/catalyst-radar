@@ -25,24 +25,51 @@ class CollectionTests(unittest.TestCase):
         write_json(self.root / 'config.json', self.config)
         self.enterContext(patch('urllib.request.OpenerDirector.open', side_effect=AssertionError('TEST NETWORK FORBIDDEN')))
 
-    def test_daily_cloud_request_is_not_an_installed_schedule(self):
+    def test_cloud_schedule_is_reported_without_this_process_installing_it(self):
         output = io.StringIO()
         with redirect_stdout(output):
             code = main(['--root', str(self.root), 'schedule'])
         result = json.loads(output.getvalue())
         self.assertEqual(code, 0)
-        self.assertEqual(result['status'], 'NOT_INSTALLED')
-        self.assertFalse(result['requested_schedule']['enabled'])
-        deployment_id = result['requested_schedule']['deployment_id']
-        if deployment_id:
-            self.assertIn('PAUSED', result['requested_schedule']['hosting'].upper())
-        self.assertEqual(result['requested_schedule']['execution'], 'cloud')
-        self.assertEqual(result['requested_schedule']['cron'], '0 9 * * *')
-        self.assertEqual(result['requested_schedule']['timezone'], 'Asia/Singapore')
+        schedule = result['requested_schedule']
+        self.assertEqual(result['status'], 'DECLARED_ACTIVE_IN_CLOUD' if schedule['enabled'] else 'NOT_INSTALLED')
+        if schedule['enabled'] and schedule.get('deployment_id'):
+            self.assertIn('ACTIVE', schedule['hosting'].upper())
+        self.assertEqual(schedule['execution'], 'cloud')
+        self.assertEqual(schedule['cron'], '0 9 * * *')
+        self.assertEqual(schedule['timezone'], 'Asia/Singapore')
         self.assertEqual(result['planned_source_fetches_per_day'], 1)
         self.assertNotIn('command', result)
         self.assertFalse((self.root / 'state').exists())
         self.assertFalse((self.root / 'reports').exists())
+
+    def test_disabling_the_declared_schedule_reports_not_installed(self):
+        self.config['schedule']['enabled'] = False
+        write_json(self.root / 'config.json', self.config)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(['--root', str(self.root), 'schedule'])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'NOT_INSTALLED')
+        self.assertFalse((self.root / 'state').exists())
+
+    def test_a_failed_run_that_was_asked_to_publish_reports_the_failure(self):
+        with patch('radar.cli.collect', side_effect=FeedError('TRUSTED_CA_BUNDLE_MISSING')), \
+                patch('radar.telegram.notify_failure', return_value={'status': 'SENT', 'reason': 'TRUSTED_CA_BUNDLE_MISSING', 'message_id': 77}) as notice:
+            manifest, code = run_pipeline(self.root, harvest=True, send=True)
+        self.assertEqual((code, manifest['status'], manifest['error']), (1, 'FAILED', 'TRUSTED_CA_BUNDLE_MISSING'))
+        self.assertEqual(manifest['failure_notice']['status'], 'SENT')
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[2], 'TRUSTED_CA_BUNDLE_MISSING')
+        self.assertEqual(manifest['delivery']['status'], 'NOT_ATTEMPTED')
+
+    def test_a_local_failure_without_a_publish_request_stays_local(self):
+        with patch('radar.cli.collect', side_effect=FeedError('TRUSTED_CA_BUNDLE_MISSING')), \
+                patch('radar.telegram.notify_failure') as notice:
+            manifest, code = run_pipeline(self.root, harvest=True)
+        self.assertEqual(code, 1)
+        self.assertNotIn('failure_notice', manifest)
+        notice.assert_not_called()
 
     def feed(self):
         feed = collect(self.root, self.config, fetcher=lambda source: RSS, now=NOW)

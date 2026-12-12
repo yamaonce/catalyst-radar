@@ -681,5 +681,77 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn(TOKEN, json.dumps(outcome))
 
 
+class FailureNoticeTests(unittest.TestCase):
+    """Isolated TEST FIXTURE transport only; the notice path carries no market claims."""
+
+    def setUp(self):
+        self.network_guards = []
+        for target in ("urllib.request.urlopen", "urllib.request.OpenerDirector.open", "socket.create_connection", "socket.socket.connect"):
+            guard = patch(target, side_effect=AssertionError("UNMOCKED_NETWORK_FORBIDDEN"))
+            self.network_guards.append(guard.start())
+            self.addCleanup(guard.stop)
+        temp = tempfile.TemporaryDirectory(prefix="notice-test-", dir=ROOT / "tests")
+        self.addCleanup(temp.cleanup)
+        self.state_dir = Path(temp.name) / "state"
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+        clock = patch.object(telegram, "_now", return_value=self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.text = {"ok": True, "result": {"message_id": 77, "chat": {"id": CHAT}}}
+        self.fake = FakeTransport([self.text])
+
+    def tearDown(self):
+        for guard in self.network_guards:
+            guard.assert_not_called()
+
+    def notice_texts(self):
+        return [fields["text"] for method, fields, _ in self.fake.calls if method == "sendMessage"]
+
+    def test_notice_states_the_stage_failure_and_records_the_receipt(self):
+        result = telegram.notify_failure(self.state_dir, ENV, "TRUSTED_CA_BUNDLE_MISSING", transport=self.fake)
+        self.assertEqual(result["status"], "SENT")
+        self.assertEqual(result["message_id"], 77)
+        self.assertEqual([call[0] for call in self.fake.calls], ["getMe", "getChat", "sendMessage"])
+        text = self.notice_texts()[0]
+        self.assertIn("TRUSTED_CA_BUNDLE_MISSING", text)
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn(str(CHAT), text)
+        state = storage.read_json(self.state_dir / "notice.json")
+        self.assertEqual(state["reason"], "TRUSTED_CA_BUNDLE_MISSING")
+        self.assertFalse((self.state_dir / "delivery.json").exists())
+
+    def test_the_same_reason_is_suppressed_inside_the_cooldown(self):
+        first = telegram.notify_failure(self.state_dir, ENV, "MISSING_INPUT_OR_CONFIGURATION", transport=self.fake)
+        self.assertEqual(first["status"], "SENT")
+        fake = FakeTransport([self.text])
+        second = telegram.notify_failure(self.state_dir, ENV, "MISSING_INPUT_OR_CONFIGURATION", transport=fake)
+        self.assertEqual(second["status"], "SKIPPED_COOLDOWN")
+        self.assertEqual(fake.calls, [])
+        third = telegram.notify_failure(self.state_dir, ENV, "MALFORMED_JSON", transport=fake)
+        self.assertEqual(third["status"], "SENT")
+        self.assertEqual(len([call for call in fake.calls if call[0] == "sendMessage"]), 1)
+
+    def test_disabled_publishing_and_free_form_reasons_never_reach_the_api(self):
+        fake = FakeTransport([self.text])
+        disabled = telegram.notify_failure(self.state_dir, {**ENV, "TELEGRAM_PUBLISH_ENABLED": "false"}, "MALFORMED_JSON", transport=fake)
+        self.assertEqual(disabled["status"], "NOT_ENABLED")
+        for reason in ("buy NVDA now", "https://example.invalid", "x" * 65, "", None, 7):
+            rejected = telegram.notify_failure(self.state_dir, ENV, reason, transport=fake)
+            self.assertEqual(rejected["status"], "NOT_SENT")
+        self.assertEqual(fake.calls, [])
+
+    def test_an_unreadable_notice_state_still_delivers_once(self):
+        storage.write_json(self.state_dir / "notice.json", {"reason": "MALFORMED_JSON", "sent_at": "not-a-time"})
+        result = telegram.notify_failure(self.state_dir, ENV, "MALFORMED_JSON", transport=self.fake)
+        self.assertEqual(result["status"], "SENT")
+
+    def test_a_rejected_notice_leaves_no_state_for_a_later_run_to_replay(self):
+        fake = FakeTransport([{"ok": False, "error_code": 403, "description": TOKEN}])
+        result = telegram.notify_failure(self.state_dir, ENV, "TRUSTED_CA_BUNDLE_MISSING", transport=fake)
+        self.assertEqual(result["status"], "API_REJECTED")
+        self.assertNotIn(TOKEN, json.dumps(result))
+        self.assertFalse((self.state_dir / "notice.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

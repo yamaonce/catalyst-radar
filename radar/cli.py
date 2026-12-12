@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from .model import FeedError, assess_freshness, content_id, iso, select_alerts, timestamp, validate_feed
+from .sources import SOURCES, collect
+from .storage import ROOT, atomic_write, load_env, read_json, run_lock, write_json
+
+
+def load_config(root: Path) -> dict:
+    config = read_json(root / "config.json")
+    if not isinstance(config, dict) or config.get("schema_version") != 1 or config.get("mode") != "INFORMATION_ONLY":
+        raise FeedError("INVALID_CONFIGURATION")
+    if not isinstance(config.get("source_ids"), list) or not all(s in SOURCES for s in config["source_ids"]) or len(set(config["source_ids"])) != len(config["source_ids"]):
+        raise FeedError("INVALID_SOURCE_CONFIGURATION")
+    reasons = config.get("disabled_source_reasons", {})
+    if not isinstance(reasons, dict) or any(key not in SOURCES or not isinstance(value, str) or not value.strip() for key, value in reasons.items()):
+        raise FeedError("INVALID_DISABLED_SOURCE_REASONS")
+    if not isinstance(config.get("watchlist"), list) or not all(isinstance(s, str) and re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", s) for s in config["watchlist"]):
+        raise FeedError("INVALID_WATCHLIST")
+    for key, maximum in (("lookback_hours", 168), ("max_feed_age_minutes", 1440)):
+        if type(config.get(key)) is not int or not 1 <= config[key] <= maximum:
+            raise FeedError("INVALID_AGE_POLICY")
+    if not isinstance(config.get("limits"), dict) or set(config["limits"]) != {"positive", "negative", "other", "social"}:
+        raise FeedError("INVALID_SECTION_LIMITS")
+    if any(type(n) is not int or not 1 <= n <= 100 for n in config["limits"].values()):
+        raise FeedError("INVALID_SECTION_LIMITS")
+    render = config.get("render", {})
+    if not isinstance(render, dict) or set(render) - {"engine", "cards", "css_width", "scale"}:
+        raise FeedError("INVALID_RENDER_CONFIGURATION")
+    if render.get("engine", "auto") not in {"auto", "browser", "pillow"}:
+        raise FeedError("INVALID_RENDER_ENGINE")
+    if any(type(render[key]) is not int for key in render if key != "engine"):
+        raise FeedError("INVALID_RENDER_CONFIGURATION")
+    return config
+
+
+def safe_failure(error: Exception) -> str:
+    if isinstance(error, FileNotFoundError):
+        return "MISSING_INPUT_OR_CONFIGURATION"
+    if isinstance(error, json.JSONDecodeError):
+        return "MALFORMED_JSON"
+    if isinstance(error, (FeedError, RuntimeError)) and re.fullmatch(r"[A-Z0-9_]+", str(error)):
+        return str(error)
+    return "LOCAL_" + type(error).__name__.upper()
+
+
+def run_pipeline(root: Path, *, harvest: bool, send: bool = False, include_report: bool = False, feed_path: Path | None = None, as_of: datetime | None = None, briefing_path: Path | None = None) -> tuple[dict, int]:
+    root = root.resolve()
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:12]
+    output_dir = root / "reports" / "runs" / run_id
+    output_dir.mkdir(parents=True)
+    manifest = {"schema_version": 1, "run_id": run_id, "mode": "INFORMATION_ONLY", "status": "STARTED", "output_dir": str(output_dir),
+                "pages": [], "delivery": {"status": "NOT_REQUESTED"}, "started_at": iso(datetime.now(timezone.utc))}
+    code = 1
+    with run_lock(root / "state" / "run.lock"):
+        write_json(root / "reports" / "manifest.json", manifest)
+        try:
+            config = load_config(root)
+            feed = collect(root, config) if harvest else read_json(feed_path or root / "data" / "catalyst_feed.json")
+            if briefing_path is not None:
+                feed["briefing"] = read_json(briefing_path)
+            validate_feed(feed)
+            if "briefing" in feed and timestamp(feed["briefing"]["created_at"]) > datetime.now(timezone.utc):
+                raise FeedError("FUTURE_BRIEFING_TIMESTAMP")
+            assessment = as_of or datetime.now(timezone.utc)
+            feed = assess_freshness(feed, assessment, config["max_feed_age_minutes"])
+            selected = sum(len(items) for items in select_alerts(feed, config["limits"]).values())
+            feed["counts"].update(displayed_stories=selected, omitted_stories=len(feed["alerts"]) - selected)
+            validate_feed(feed)
+            write_json(output_dir / "input.json", feed)
+            manifest.update(feed_id=feed["feed_id"], content_id=content_id(feed), input_status=feed["collection"]["status"],
+                            coverage=feed["coverage"], freshness=feed["freshness"], is_fixture=feed["is_fixture"])
+            from .render import render_feed
+            rendered = render_feed(feed, output_dir, limits=config["limits"], regular_font=config.get("fonts", {}).get("regular"),
+                                   bold_font=config.get("fonts", {}).get("bold"), render_options=config.get("render"))
+            manifest.update(rendered, status="RENDERED", rendered_at=iso(datetime.now(timezone.utc)))
+            manifest["report_sha256"] = hashlib.sha256(Path(manifest["report_path"]).read_bytes()).hexdigest()
+            write_json(output_dir / "manifest.json", manifest)
+            for page in manifest["pages"]:
+                atomic_write(root / "reports" / Path(page["path"]).name, Path(page["path"]).read_bytes())
+            atomic_write(root / "reports" / "catalyst_brief.md", Path(manifest["report_path"]).read_bytes())
+            code = 0 if feed["collection"]["status"] == "OK" else 2
+            if feed["freshness"]["state"] != "CURRENT":
+                code = 2
+            if send:
+                from .telegram import publish
+                env = load_env(root / ".env", dict(os.environ))
+                manifest["delivery"] = publish(feed, manifest, root / "state", env, include_report=include_report)
+                if manifest["delivery"]["status"] not in {"SENT", "SKIPPED_NO_CHANGE"}:
+                    code = 3
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError) as error:
+            manifest.update(status="FAILED", error=safe_failure(error), pages=[], delivery={"status": "NOT_ATTEMPTED"})
+            code = 1
+        finally:
+            manifest["finished_at"] = iso(datetime.now(timezone.utc))
+            write_json(output_dir / "manifest.json", manifest)
+            write_json(root / "reports" / "manifest.json", manifest)
+    return manifest, code
+
+
+def setup_telegram(root: Path):
+    if not sys.stdin.isatty():
+        raise RuntimeError("INTERACTIVE_TERMINAL_REQUIRED")
+    env_path = root / ".env"
+    if env_path.is_symlink():
+        raise RuntimeError("SYMLINK_ENV_REFUSED")
+    current = load_env(env_path, {})
+    if current.get("TELEGRAM_BOT_TOKEN"):
+        raise RuntimeError("EXISTING_TOKEN_PRESENT_EDIT_ENV_LOCALLY")
+    token = getpass.getpass("Owner-selected Telegram bot token (hidden): ").strip()
+    chat = input("Owner numeric Telegram chat ID: ").strip()
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,}", token) or not re.fullmatch(r"-?[0-9]+", chat):
+        raise RuntimeError("INVALID_TELEGRAM_CREDENTIAL_FORMAT")
+    atomic_write(env_path, "TELEGRAM_BOT_TOKEN=" + token + "\nTELEGRAM_CHAT_ID=" + chat + "\nTELEGRAM_PUBLISH_ENABLED=false\n")
+    os.chmod(env_path, 0o600)
+    print("Credentials stored locally; publishing remains disabled. Run telegram-check, then enable TELEGRAM_PUBLISH_ENABLED in .env.")
+
+
+def summary(manifest: dict):
+    print(json.dumps({"run_id": manifest["run_id"], "status": manifest["status"], "input_status": manifest.get("input_status"),
+                      "pages": len(manifest["pages"]), "displayed_stories": manifest.get("displayed_stories"), "omitted_stories": manifest.get("omitted_stories"),
+                      "delivery": manifest["delivery"]["status"], "error": manifest.get("error"), "output_dir": manifest["output_dir"]}, indent=2))
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Information-only Catalyst Radar; never accesses broker accounts or order tools.")
+    parser.add_argument("--root", type=Path, default=ROOT, help="Explicit project root; defaults to the package's project")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "render"):
+        command = commands.add_parser(name)
+        command.add_argument("--send", action="store_true", help="Explicitly publish current-run output if configured and safe")
+        command.add_argument("--include-report", action="store_true")
+        if name == "render":
+            command.add_argument("--feed", type=Path)
+            command.add_argument("--briefing", type=Path, help="Explicit Qoder synthesis bound to this exact capture; never loaded automatically")
+            command.add_argument("--as-of", help="Explicit ISO assessment time for reproducible rendering; publisher still checks the actual clock")
+    for name in ("collect", "briefing-input", "validate", "doctor", "sources", "telegram-check", "setup-telegram", "schedule"):
+        commands.add_parser(name)
+    loop = commands.add_parser("loop", help="Bounded foreground loop, not an installed background schedule")
+    loop.add_argument("--interval-minutes", type=int, default=30)
+    loop.add_argument("--runs", type=int, default=48)
+    loop.add_argument("--send", action="store_true")
+    loop.add_argument("--include-report", action="store_true")
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    try:
+        if args.command in {"run", "render"}:
+            path = getattr(args, "feed", None)
+            if path and not path.is_absolute():
+                path = root / path
+            briefing_path = getattr(args, "briefing", None)
+            if briefing_path and not briefing_path.is_absolute():
+                briefing_path = root / briefing_path
+            reference = timestamp(args.as_of) if getattr(args, "as_of", None) else None
+            manifest, code = run_pipeline(root, harvest=args.command == "run", send=args.send, include_report=args.include_report, feed_path=path, as_of=reference, briefing_path=briefing_path)
+            summary(manifest)
+            return code
+        if args.command == "collect":
+            with run_lock(root / "state" / "run.lock"):
+                feed = collect(root, load_config(root))
+            print(json.dumps({"status": feed["collection"]["status"], "counts": feed["counts"]}, indent=2))
+            return 0 if feed["collection"]["status"] == "OK" else 2
+        if args.command == "briefing-input":
+            from .briefing import packet
+            feed = validate_feed(read_json(root / "data" / "catalyst_feed.json"))
+            destination = root / "data" / "briefing_input.json"
+            write_json(destination, packet(feed))
+            print(json.dumps({"status": "EVIDENCE_READY", "path": str(destination), "stories": len(feed["alerts"]), "agent_synthesis": "NOT_YET_WRITTEN"}, indent=2))
+        elif args.command == "validate":
+            feed = validate_feed(read_json(root / "data" / "catalyst_feed.json"))
+            print("VALIDATED " + feed["feed_id"])
+        elif args.command == "sources":
+            print(json.dumps(read_json(root / "data" / "source_status.json"), indent=2))
+        elif args.command == "doctor":
+            from .web import browser_path
+            config = load_config(root)
+            env = load_env(root / ".env", dict(os.environ))
+            browser = browser_path()
+            print(json.dumps({"python": sys.version.split()[0], "pillow": importlib.metadata.version("Pillow"), "root": str(root),
+                              "mode": config["mode"], "render_engine": config.get("render", {}).get("engine", "auto"),
+                              "browser_binary": str(browser) if browser else None,
+                              "telegram_configured": bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID")),
+                              "publishing_enabled": env.get("TELEGRAM_PUBLISH_ENABLED", "false").lower() == "true",
+                              "schedule_installed": False, "source_access": "Run collect to verify live source status."}, indent=2))
+        elif args.command == "telegram-check":
+            from .telegram import check_destination
+            result = check_destination(load_env(root / ".env", dict(os.environ)))
+            print(json.dumps(result, indent=2))
+            return 0 if result["status"] == "VERIFIED_READ_ONLY" else 3
+        elif args.command == "setup-telegram":
+            setup_telegram(root)
+        elif args.command == "schedule":
+            config = load_config(root)
+            print(json.dumps({"status": "NOT_INSTALLED", "requested_schedule": config["schedule"],
+                              "planned_source_fetches_per_day": len(config["source_ids"]) * config["schedule"]["max_runs_per_day"],
+                              "note": "Configuration is not a running schedule. Cloud setup requires uploaded code, secure Telegram credentials, durable delivery state and a verified cloud test. Qoder synthesis consumes credits; Python does not call a model. Local loop is not a cloud substitute."}, indent=2))
+        elif args.command == "loop":
+            if not 5 <= args.interval_minutes <= 1440 or not 1 <= args.runs <= 48:
+                raise FeedError("LOOP_REQUIRES_5_TO_1440_MINUTES_AND_1_TO_48_RUNS")
+            code = 0
+            for index in range(args.runs):
+                manifest, code = run_pipeline(root, harvest=True, send=args.send, include_report=args.include_report)
+                summary(manifest)
+                if code == 1 or (args.send and manifest["delivery"]["status"] not in {"SENT", "SKIPPED_NO_CHANGE"}):
+                    return code
+                if index + 1 < args.runs:
+                    time.sleep(args.interval_minutes * 60)
+            return code
+        return 0
+    except KeyboardInterrupt:
+        print("STOPPED_BY_OWNER")
+        return 130
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError) as error:
+        print(json.dumps({"status": "FAILED", "reason": safe_failure(error)}))
+        return 1

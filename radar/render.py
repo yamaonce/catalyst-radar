@@ -1,0 +1,1159 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import math
+import re
+import struct
+import unicodedata
+from dataclasses import dataclass
+from datetime import timezone
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+from . import briefing, model, storage, web
+
+WIDTH, HEIGHT = model.PAGE_WIDTH, model.SOURCE_PAGE_HEIGHT
+MARGIN, INNER_WIDTH, CONTENT_BOTTOM = 54, 972, 1210
+PALETTE = {
+    "page": "#050C1B", "panel": "#0A162D", "border": "#1D3A70",
+    "text": "#F1F5F9", "secondary": "#B5C4DC", "accent": "#38BDF8",
+    "positive": "#34D399", "negative": "#FB7185", "social": "#FBBF24",
+    "slate": "#E2E8F0", "muted": "#94A3B8", "chip": "#10233F", "chip_edge": "#1D3A70",
+}
+CARD_PER_PAGE, CARD_PAD, CARD_GAP = 3, 22, 20
+MIN_SPLIT_ROWS = 4
+COLLECTION_LABELS = {"OK": "Scan complete", "PARTIAL": "Some sources failed",
+                     "FAILED": "Scan failed", "UNKNOWN": "Scan coverage unknown"}
+CHIP_PAD_X, CHIP_GAP, CHIP_H = 13, 10, 36
+FOOTER_RULE, FOOTER_LINES = 118, (100, 58)
+CARD_CONTENT_BOTTOM = HEIGHT - FOOTER_RULE - 40
+CONTINUATION_STRIP = 42
+CARD_TYPE = {"ticker": 26, "badge": 24, "credibility": 22, "title": 40, "fact": 28, "field": 24, "stamp": 22}
+CARD_GAPS = {"title": 16, "fact": 6, "fact_first": 10, "field": 12, "field_first": 16, "stamp": 12}
+SECTIONS = {
+    "positive": "Potential positive catalysts",
+    "negative": "Potential negative catalysts",
+    "other": "Watchlist & market news",
+    "social": "Social mentions",
+}
+DEFAULT_LIMITS = {"positive": 4, "negative": 4, "other": 4, "social": 3}
+FONT_PAIRS = (
+    ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    ("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf"),
+)
+
+
+def _cmap(path: Path) -> set[int]:
+    data = path.read_bytes()
+    table_count = struct.unpack_from(">H", data, 4)[0]
+    cmap = None
+    for index in range(table_count):
+        tag, _, offset, _ = struct.unpack_from(">4sIII", data, 12 + index * 16)
+        if tag == b"cmap":
+            cmap = offset
+            break
+    if cmap is None:
+        raise ValueError("FONT_UNICODE_CMAP_REQUIRED")
+    supported = set()
+    for index in range(struct.unpack_from(">H", data, cmap + 2)[0]):
+        platform, encoding, offset = struct.unpack_from(">HHI", data, cmap + 4 + index * 8)
+        if platform != 0 and not (platform == 3 and encoding in {1, 10}):
+            continue
+        base = cmap + offset
+        fmt = struct.unpack_from(">H", data, base)[0]
+        if fmt in {12, 13}:
+            count = struct.unpack_from(">I", data, base + 12)[0]
+            for group in range(count):
+                first, last, glyph = struct.unpack_from(">III", data, base + 16 + group * 12)
+                if last > 0x10FFFF:
+                    raise ValueError("INVALID_FONT_CMAP")
+                if fmt == 13 and not glyph:
+                    continue
+                supported.update(range(first + (glyph == 0), last + 1))
+        elif fmt == 4:
+            count = struct.unpack_from(">H", data, base + 6)[0] // 2
+            ends = base + 14
+            starts = ends + count * 2 + 2
+            deltas = starts + count * 2
+            offsets = deltas + count * 2
+            for segment in range(count):
+                first = struct.unpack_from(">H", data, starts + segment * 2)[0]
+                last = struct.unpack_from(">H", data, ends + segment * 2)[0]
+                delta = struct.unpack_from(">h", data, deltas + segment * 2)[0]
+                jump = struct.unpack_from(">H", data, offsets + segment * 2)[0]
+                for codepoint in range(first, min(last + 1, 0xFFFF)):
+                    if jump:
+                        address = offsets + segment * 2 + jump + (codepoint - first) * 2
+                        glyph = struct.unpack_from(">H", data, address)[0]
+                        glyph = (glyph + delta) & 0xFFFF if glyph else 0
+                    else:
+                        glyph = (codepoint + delta) & 0xFFFF
+                    if glyph:
+                        supported.add(codepoint)
+    if not set(range(32, 127)).issubset(supported):
+        raise ValueError("FONT_ASCII_GLYPHS_REQUIRED")
+    return supported
+
+
+class _Fonts:
+    def __init__(self, regular: str | None, bold: str | None):
+        default = next((pair for pair in FONT_PAIRS if all(Path(p).is_file() for p in pair)), None)
+        if (not regular or not bold) and default is None:
+            raise ValueError("TRUETYPE_REGULAR_AND_BOLD_FONTS_REQUIRED")
+        self.paths = {"regular": Path(regular or default[0]).resolve(), "bold": Path(bold or default[1]).resolve()}
+        self.cache = {}
+        self.supported = {}
+        self.replaced = set()
+        self.info = {"glyph_policy": "Unsupported glyphs/control characters appear as [U+XXXX]; original report text is preserved."}
+        for role, path in self.paths.items():
+            font = self.get(role, 28)
+            family, style = font.getname()
+            self.supported[role] = _cmap(path)
+            self.info[role] = {"path": str(path), "family": family, "style": style, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        if self.info["regular"]["sha256"] == self.info["bold"]["sha256"] or not any(weight in self.info["bold"]["style"].lower() for weight in ("bold", "black", "heavy", "demi")):
+            raise ValueError("DISTINCT_ACTUAL_REGULAR_AND_BOLD_FONTS_REQUIRED")
+        if any(weight in self.info["regular"]["style"].lower() for weight in ("bold", "black", "heavy", "demi")):
+            raise ValueError("REGULAR_FONT_MUST_HAVE_REGULAR_WEIGHT")
+
+    def get(self, role: str, size: int):
+        key = role, size
+        if key not in self.cache:
+            self.cache[key] = ImageFont.truetype(str(self.paths[role]), size, layout_engine=ImageFont.Layout.BASIC)
+        return self.cache[key]
+
+    def safe(self, text: str, role: str) -> str:
+        result = []
+        for char in str(text):
+            if char in "\n\r\t":
+                result.append(" ")
+            elif ord(char) in self.supported[role] and unicodedata.category(char) not in {"Cc", "Cf", "Cs"}:
+                result.append(char)
+            else:
+                label = f"U+{ord(char):04X}"
+                self.replaced.add(label)
+                result.append(f"[{label}]")
+        return " ".join("".join(result).split())
+
+    def manifest(self) -> dict:
+        return {**self.info, "unsupported_codepoints": sorted(self.replaced)}
+
+
+@dataclass
+class _Text:
+    lines: list[str]
+    boxes: list[tuple]
+    size: int
+    role: str
+    color: str
+    height: int
+    step: int
+    truncated: bool
+
+
+class _Layout:
+    def __init__(self, fonts: _Fonts):
+        self.fonts = fonts
+        self.measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+
+    def text(self, value, width, size=28, role="regular", color="secondary", max_lines=None) -> _Text:
+        font = self.fonts.get(role, size)
+        value = self.fonts.safe(str(value), role)
+
+        def fits(text):
+            box = self.measure.textbbox((0, 0), text, font=font)
+            return max(box[2] - box[0], self.measure.textlength(text, font=font)) <= width
+
+        lines, current, truncated = [], "", False
+        for word in value.split():
+            candidate = f"{current} {word}" if current else word
+            if fits(candidate):
+                current = candidate
+                continue
+            if current:
+                lines.append(current)
+                current = ""
+            while word and not fits(word):
+                low, high = 1, len(word)
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    if fits(word[:mid]):
+                        low = mid
+                    else:
+                        high = mid - 1
+                if not fits(word[:low]):
+                    raise ValueError("TEXT_REGION_TOO_NARROW")
+                lines.append(word[:low])
+                word = word[low:]
+                if max_lines and len(lines) > max_lines:
+                    break
+            current = word
+            if max_lines and len(lines) >= max_lines:
+                truncated = bool(current) or len(lines) > max_lines
+                break
+        if current:
+            lines.append(current)
+        if max_lines and (len(lines) > max_lines or truncated):
+            lines = lines[:max_lines]
+            suffix = " ..."
+            while lines[-1] and not fits(lines[-1] + suffix):
+                lines[-1] = lines[-1][:-1]
+            lines[-1] = lines[-1].rstrip() + suffix
+            truncated = True
+        boxes = [self.measure.textbbox((0, 0), line, font=font) for line in lines]
+        step = max([math.ceil(size * 1.2)] + [box[3] - box[1] + 5 for box in boxes])
+        height = (len(lines) - 1) * step + (boxes[-1][3] - boxes[-1][1]) if lines else 0
+        return _Text(lines, boxes, size, role, color, height, step, truncated)
+
+    def draw(self, page, block: _Text, x, y, label, **metadata):
+        if not block.lines:
+            return
+        font = self.fonts.get(block.role, block.size)
+        draw = page["draw"]
+        limit = page.get("height", HEIGHT)
+        line_boxes = []
+        for index, (line, box) in enumerate(zip(block.lines, block.boxes)):
+            left, top, right, bottom = box
+            line_y = y + index * block.step
+            draw.text((x - left, line_y - top), line, font=font, fill=PALETTE[block.color])
+            line_boxes.append([x, line_y, x + right - left, line_y + bottom - top])
+        bbox = [x, y, max(box[2] for box in line_boxes), y + block.height]
+        if not (0 <= bbox[0] <= bbox[2] <= WIDTH and 0 <= bbox[1] <= bbox[3] <= limit):
+            raise ValueError("TEXT_OUTSIDE_CANVAS")
+        page["blocks"].append({"kind": "text", "role": label, "bbox": bbox, "line_boxes": line_boxes,
+                               "font_size": block.size, "font_role": block.role, "text": "\n".join(block.lines),
+                               "truncated": block.truncated, **metadata})
+
+
+def _time(value, zone=timezone.utc, year=True):
+    if value is None:
+        return "unknown"
+    return model.timestamp(value).astimezone(zone).strftime("%d %b %Y %H:%M" if year else "%d %b %H:%M")
+
+
+def _dual(value, year=True):
+    if value is None:
+        return "unknown (UTC / SGT)"
+    return f"{_time(value, year=year)} UTC / {_time(value, model.SGT, year)} SGT"
+
+
+def _count(value):
+    return "unknown" if value is None else str(value)
+
+
+def _freshness(feed, plain=False):
+    fresh = feed.get("freshness") or {}
+    age = fresh.get("age_seconds")
+    age_text = "unknown" if age is None else f"{age // 3600}h {(age % 3600) // 60}m" if age >= 3600 else f"{age // 60}m {age % 60}s"
+    policy = fresh.get("max_age_minutes")
+    if plain:
+        state = {"CURRENT": "Recent", "STALE": "Old: needs a new scan", "UNKNOWN": "Age not checked"}[fresh.get("state", "UNKNOWN")]
+        collected = "Collection time unknown" if age is None else f"Collected {age_text} ago"
+        limit = "Age limit unknown" if policy is None else f"Age limit {policy} min"
+        return f"{state} · {collected} · {limit}"
+    return f"{fresh.get('state', 'UNKNOWN')} · Capture age {age_text} · Limit {_count(policy)} min"
+
+
+def _new_page(layout, feed, mix, displayed, omitted, first):
+    image = Image.new("RGB", (WIDTH, HEIGHT), PALETTE["page"])
+    page = {"image": image, "draw": ImageDraw.Draw(image), "blocks": [], "height": HEIGHT}
+    page["draw"].rectangle((MARGIN, 24, MARGIN + 80, 29), fill=PALETTE["accent"])
+    y = 43
+
+    def line(text, label, size=28, role="regular", color="secondary", gap=8, max_lines=2):
+        nonlocal y
+        block = layout.text(text, INNER_WIDTH, size, role, color, max_lines)
+        layout.draw(page, block, MARGIN, y, label)
+        y += block.height + gap
+
+    if feed["is_fixture"]:
+        line(model.FIXTURE_LABEL, "fixture", color="social", role="bold", gap=12)
+    line("Market Catalyst Radar", "brand", 48 if first else 34, "bold", "text", 12)
+    line(f"Capture {_dual(feed['generated_at'], True)}", "capture")
+    coverage = feed["coverage"]
+    if first:
+        line(f"Window UTC  {_time(coverage['start'])} — {_time(coverage['end'])}", "coverage")
+    state = feed["collection"]["status"]
+    active = [s for s in feed["collection"]["sources"] if s["status"] != "DISABLED"]
+    disabled = len(feed["collection"]["sources"]) - len(active)
+    successful = sum(s["status"] == "OK" for s in active)
+    sample = "Bounded sample" if coverage["completeness"] == "BOUNDED_SAMPLE" else "Coverage unknown"
+    source_status = f"Sources {successful}/{len(active)} OK" + (f" · {disabled} disabled" if disabled else "")
+    line(f"{COLLECTION_LABELS[state]} · {source_status}", "collection", color="accent" if state == "OK" else "social")
+    if first:
+        line(f"{sample} · Scanned {_count(feed['counts']['raw_records_scanned'])} · Unique {len(feed['alerts'])} · Shown {displayed}", "counts")
+    line(_freshness(feed), "freshness", color="social" if (feed.get("freshness") or {}).get("state") != "CURRENT" else "secondary", gap=14)
+    if first:
+        line("Classified story mix · Not market sentiment", "mix_title", role="bold", color="text", gap=12)
+        bar_y = y
+        page["draw"].rounded_rectangle((MARGIN, bar_y, WIDTH - MARGIN, bar_y + 12), radius=6, fill=PALETTE["border"])
+        if mix["directional"]:
+            positive_width = round(INNER_WIDTH * mix["positive"] / mix["directional"])
+            if positive_width:
+                page["draw"].rectangle((MARGIN, bar_y, MARGIN + positive_width - 1, bar_y + 12), fill=PALETTE["positive"])
+            if positive_width < INNER_WIDTH:
+                page["draw"].rectangle((MARGIN + positive_width, bar_y, WIDTH - MARGIN, bar_y + 12), fill=PALETTE["negative"])
+        page["blocks"].append({"kind": "bar", "role": "story_mix", "bbox": [MARGIN, bar_y, WIDTH - MARGIN, bar_y + 12], "counts": dict(mix), "neutral": not mix["directional"]})
+        y += 24
+        label = f"{mix['positive']} positive / {mix['negative']} negative · Non-social only" if mix["directional"] else "No directional stories classified"
+        line(label, "mix_denominator", gap=10)
+        line(f"Excluded: {mix['social']} social · {mix['other']} mixed / neutral / unknown", "mix_excluded", gap=10)
+        excluded = sum(model.briefing_copy(a)["exclusion_reason"] is not None for a in feed["alerts"])
+        if excluded:
+            line(f"{excluded} captures excluded by quality checks · Kept in report", "briefing_exclusions", gap=10)
+    page["y"] = y + 12
+    return page
+
+
+def _story_reference(alert):
+    # A display identifier, never a source-supplied path or executable link.
+    return "R-" + hashlib.sha256(alert["story_id"].encode("utf-8")).hexdigest()[:10].upper()
+
+
+GLOSSARY = (
+    (r"\bvaluation\b", "Valuation = the value assigned to a business when negotiating a deal."),
+    (r"\bHormuz\b", "Strait of Hormuz = a major route for oil shipments from the Persian Gulf."),
+    (r"\bNY Fed\b", "NY Fed = Federal Reserve Bank of New York."),
+    (r"(?<!NY )\bFed\b", "Fed = the US central bank."),
+    (r"\bFOMC\b", "FOMC = the Fed's interest-rate policy committee."),
+    (r"\bbln\b", "bln = billion."),
+    (r"\bbid[- ]to[- ]cover\b", "Bid-to-cover = total bids divided by the amount offered."),
+    (r"\bauction high yield\b", "Auction high yield = the highest accepted annualized rate."),
+    (r"\bawards.{0,35}bids at high\b", "Awards at high = the percentage of bids accepted at that highest rate."),
+    (r"\bbasis points?\b", "100 basis points = one percentage point."),
+    (r"\bbuyback\b", "Buyback = a company purchasing its own shares."),
+    (r"\b(?:stock|share|equity) warrants?\b", "Stock warrant = a right to buy new company shares under specified terms."),
+)
+
+
+def _card(layout, alert):
+    width = INNER_WIDTH - 44
+    copy = model.briefing_copy(alert)
+    provenance = {"PRIMARY_SOURCE": "PRIMARY SOURCE", "NEWS_REPORT": "NEWS REPORT", "SOCIAL_RUMOUR": "SOCIAL / RUMOUR", "UNVERIFIED": "UNVERIFIED"}[alert["provenance"]]
+    if model.section(alert) == "social":
+        provenance = "SOCIAL / RUMOUR"
+    checked = alert["verification_state"] == "CORROBORATED"
+    symbols = "Mentions: " + " · ".join(alert["symbols"]) if alert["symbols"] else "No explicit symbol mentions"
+    if not alert["symbols"] and alert.get("scope") == "MARKET_WIDE":
+        symbols = "Market-wide news"
+    fields = [
+        ("symbols", f"{_story_reference(alert)} · {symbols}", 28, "bold", "accent"),
+        ("provenance", f"{provenance} · {alert['source_name']}", 28, "regular", "secondary"),
+        ("publication", f"Published {_dual(alert['published_at'])}", 28, "regular", "secondary"),
+        ("fact_label", "WHAT HAPPENED · SOURCE CLAIM", 28, "bold", "accent"),
+        ("headline", copy["headline"], 36, "bold", "text"),
+    ]
+    if copy["summary"]:
+        fields.append(("summary", copy["summary"], 34, "regular", "text"))
+    context = alert.get("context", {})
+    impact = alert["potential_impact"]
+    if impact != "UNKNOWN":
+        fields.append(("explanation", f"Why it matters · {impact.title()}: {alert['impact_explanation']}", 34, "regular", "text"))
+    if context.get("note"):
+        fields.append(("context", f"Why it matters (context): {context['note']}", 34, "regular", "text"))
+    elif impact == "UNKNOWN":
+        fields.append(("context", "Why it matters: The captured text does not establish a specific business or market effect.", 34, "regular", "text"))
+    terms = [meaning for pattern, meaning in GLOSSARY if re.search(pattern, copy["headline"] + " " + copy["summary"], re.I)]
+    if terms:
+        fields.append(("glossary", "Plain English: " + " ".join(terms), 34, "regular", "secondary"))
+    uncertainty = context.get("uncertainty", "This source claim alone does not establish the eventual business or market effect.")
+    if copy["detail_state"] == "HEADLINE_ONLY":
+        uncertainty = "Only a headline was supplied; underlying detail was not captured. " + uncertainty
+    elif copy["detail_state"] == "SOCIAL_POST":
+        uncertainty = "Only the social post was captured, not its supporting sources. " + uncertainty
+    fields.append(("uncertainty", "What remains uncertain: " + uncertainty, 34, "regular", "text"))
+    direction = "Direction unassessed" if impact == "UNKNOWN" else f"Potential impact: {impact.title()} · Not a forecast"
+    fields.extend([
+        ("direction", direction, 28, "bold", "secondary"),
+        ("verification", "Corroboration references recorded" if checked else "Not independently verified", 28, "regular", "secondary"),
+    ])
+    if alert["published_at"] is None:
+        fields.append(("observation", f"First seen {_dual(alert['first_observed_at'])}", 28, "regular", "secondary"))
+    blocks = [(name, layout.text(value, width, size, role, color)) for name, value, size, role, color in fields]
+    return blocks, sum(block.height + 10 for _, block in blocks) + 26
+
+
+FIELD_LABELS = {"why_it_matters": "Why it matters:", "watch_next": "Watch next:", "uncertainty": "Caveat:"}
+
+
+def _glyph(fonts, role, char, fallback):
+    return char if ord(char) in fonts.supported[role] else fallback
+
+
+def _card_marks(fonts):
+    return {"POSITIVE": (_glyph(fonts, "bold", "▲", "+"), "positive", "BULLISH"),
+            "NEGATIVE": (_glyph(fonts, "bold", "▼", "-"), "negative", "BEARISH"),
+            "MIXED": (_glyph(fonts, "bold", "◆", "±"), "social", "MIXED"),
+            "WATCH": (_glyph(fonts, "bold", "◆", "♦"), "accent", "WATCH")}
+
+
+def _item_direction(item, alerts, marks):
+    impacts = {alerts[key]["potential_impact"] for key in briefing.story_ids(item)}
+    state = ("POSITIVE" if impacts == {"POSITIVE"} else "NEGATIVE" if impacts == {"NEGATIVE"}
+             else "MIXED" if impacts == {"POSITIVE", "NEGATIVE"} else "WATCH")
+    marker, color, label = marks[state]
+    return state, marker, color, label
+
+
+def _item_ticker(item, alerts, social=False):
+    ids = briefing.story_ids(item)
+    tally = {}
+    for key in ids:
+        symbols = list(dict.fromkeys((alerts[key].get("selection", {}).get("headline_symbols") or [])
+                                     + alerts[key]["symbols"]))
+        for position, symbol in enumerate(symbols):
+            rank = tally.setdefault(symbol, [0, position])
+            rank[0] += 1
+            rank[1] = min(rank[1], position)
+    if tally:
+        return "$" + min(tally, key=lambda symbol: (-tally[symbol][0], tally[symbol][1], symbol))
+    return "POST" if social else ("$MACRO" if all(alerts[key].get("scope") == "MARKET_WIDE" for key in ids) else "NEWS")
+
+
+PROVENANCE_STRENGTH = {"PRIMARY_SOURCE": 0, "NEWS_REPORT": 1, "UNVERIFIED": 2, "SOCIAL_RUMOUR": 3}
+
+
+def _item_credibility(item, alerts):
+    ids = briefing.story_ids(item)
+    if any(model.section(alerts[key]) == "social" for key in ids):
+        state, color = "SOCIAL / RUMOUR", "social"
+    else:
+        best = min(PROVENANCE_STRENGTH[alerts[key]["provenance"]] for key in ids)
+        state, color = {0: ("OFFICIAL", "positive"), 1: ("REPORTED", "accent")}.get(best, ("UNVERIFIED", "social"))
+    ordered = sorted(ids, key=lambda key: (PROVENANCE_STRENGTH[alerts[key]["provenance"]], key))
+    names = list(dict.fromkeys(alerts[key]["source_name"] for key in ordered))
+    publisher = names[0] if len(names) == 1 else f"{names[0]} +{len(names) - 1}"
+    return f"{state} · {publisher}", color
+
+
+def _briefing_order(feed, alerts):
+    items = feed["briefing"]["items"]
+    def rank(index_item):
+        index, item = index_item
+        section = briefing.item_section(item, alerts)
+        return (1 if section == "social" else 0, 0 if item["priority"] == "LEAD" else 1, index)
+    return [item for _, item in sorted(enumerate(items), key=rank)]
+
+
+def _chip(layout, text, size, role, color, edge):
+    block = layout.text(text, INNER_WIDTH, size, role, color)
+    if len(block.lines) > 1:
+        raise ValueError("BRIEFING_CHIP_TEXT_TOO_LONG")
+    box = block.boxes[0]
+    return {"block": block, "label": " ".join(block.lines), "width": box[2] - box[0], "height": box[3] - box[1],
+            "color": color, "edge": edge}
+
+
+def _chip_rows(layout, chips, width):
+    rows, row, x = [], [], 0
+    for chip in chips:
+        total = chip["width"] + CHIP_PAD_X * 2
+        gap = CHIP_GAP if row else 0
+        if row and x + gap + total > width:
+            rows.append(row)
+            row, x, gap = [], 0, 0
+        row.append(chip)
+        x += gap + total
+    if row:
+        rows.append(row)
+    return rows
+
+
+def _field(layout, label, value, width, size=26, label_color="accent", body_color="slate"):
+    head = layout.text(label, width, size, "bold", label_color)
+    if len(head.lines) > 1:
+        raise ValueError("BRIEFING_LABEL_TOO_LONG")
+    head_width = head.boxes[0][2] - head.boxes[0][0]
+    body = layout.text(value, max(width - head_width - 10, 220), size, "regular", body_color)
+    return {"head": head, "body": body, "head_width": head_width, "height": max(head.height, body.height)}
+
+
+def _briefing_card(layout, item, alerts, marks):
+    inner = INNER_WIDTH - 2 * CARD_PAD
+    state, marker, direction_color, direction_label = _item_direction(item, alerts, marks)
+    social = briefing.item_section(item, alerts) == "social"
+    credibility, credibility_color = _item_credibility(item, alerts)
+    chips = _chip_rows(layout, [_chip(layout, _item_ticker(item, alerts, social), CARD_TYPE["ticker"], "bold", "text", "accent"),
+                                _chip(layout, f"{marker} {direction_label}", CARD_TYPE["badge"], "bold", direction_color, direction_color),
+                                _chip(layout, credibility, CARD_TYPE["credibility"], "regular", credibility_color, "chip_edge")], inner)
+    def text_row(label, block, gap):
+        return {"kind": "text", "label": label, "block": block, "gap": gap, "height": block.height}
+
+    rows = [{"kind": "chips", "rows": chips, "gap": 0, "height": len(chips) * (CHIP_H + 8) - 8},
+            text_row("briefing_title", layout.text(item["title"], inner, CARD_TYPE["title"], "bold", "text"), CARD_GAPS["title"])]
+    for index, fact in enumerate(item["facts"]):
+        gap = CARD_GAPS["fact_first"] if index == 0 else CARD_GAPS["fact"]
+        rows.append(text_row("briefing_fact", layout.text(fact["text"], inner, CARD_TYPE["fact"], "regular", "slate"), gap))
+    for index, (label, key, color) in enumerate((("briefing_context", "why_it_matters", "accent"),
+                                                 ("briefing_watch", "watch_next", "accent"),
+                                                 ("briefing_uncertainty", "uncertainty", "social"))):
+        gap = CARD_GAPS["field_first"] if index == 0 else CARD_GAPS["field"]
+        field = _field(layout, FIELD_LABELS[key], item[key], inner, size=CARD_TYPE["field"], label_color=color)
+        rows.append({"kind": "field", "label": label, "gap": gap, "height": field["height"], "field": field})
+    ids = briefing.story_ids(item)
+    newest = max((alerts[key]["published_at"] for key in ids if alerts[key]["published_at"]), key=model.timestamp, default=None)
+    stamp = layout.text((f"Published {_time(newest, model.SGT, True)} SGT" if newest else "Publication time not supplied") +
+                        f" · {len(ids)} source {'report' if len(ids) == 1 else 'reports'}", inner, CARD_TYPE["stamp"], "regular", "muted")
+    rows.append(text_row("briefing_stamp", stamp, CARD_GAPS["stamp"]))
+    return {"rows": rows, "height": CARD_PAD + _rows_height(rows) + CARD_PAD, "direction": direction_color,
+            "state": state, "lead": item["priority"] == "LEAD", "social": social,
+            "briefing_id": "B-" + model.digest(item)[:10].upper(), "evidence_story_ids": ids, "item": item}
+
+
+def _rows_height(rows):
+    return sum(row["height"] + row["gap"] for row in rows) - rows[0]["gap"]
+
+
+def _frame_height(card, start, stop):
+    rows = card["rows"][start:stop]
+    if not rows:
+        return 0
+    return _rows_height(rows) + 2 * CARD_PAD + (CONTINUATION_STRIP if start else 0)
+
+
+def _paint_frame(layout, page, card, top, rows, continued):
+    left, right = MARGIN, WIDTH - MARGIN
+    height = _rows_height(rows) + 2 * CARD_PAD + (CONTINUATION_STRIP if continued else 0)
+    trace = {"briefing_id": card["briefing_id"], "section": "social" if card["social"] else "news",
+             "priority": card["item"]["priority"]}
+    page["draw"].rounded_rectangle((left, top, right, top + height), radius=16, fill=PALETTE["panel"],
+                                   outline=PALETTE["border"], width=2)
+    page["draw"].rounded_rectangle((left, top + 18, left + (7 if card["lead"] else 4), top + height - 18),
+                                   radius=3, fill=PALETTE[card["direction"]])
+    y = top + CARD_PAD
+    if continued:
+        block = layout.text(f"{card['briefing_id']} · Continued from the previous page", INNER_WIDTH - 2 * CARD_PAD,
+                            22, "bold", "accent")
+        layout.draw(page, block, left + CARD_PAD, y, "briefing_continuation", **trace)
+        y += CONTINUATION_STRIP
+    for row in rows:
+        y += row["gap"]
+        if row["kind"] == "chips":
+            for chips in row["rows"]:
+                x = left + CARD_PAD
+                for index, chip in enumerate(chips):
+                    box = [x, y, x + chip["width"] + 2 * CHIP_PAD_X, y + CHIP_H]
+                    page["draw"].rounded_rectangle(box, radius=10, fill=PALETTE["chip"], outline=PALETTE[chip["edge"]], width=2)
+                    page["blocks"].append({"kind": "chip", "role": "briefing_chip", "bbox": box, "label": chip["label"],
+                                           "font_size": chip["block"].size, "font_role": chip["block"].role,
+                                           "truncated": False, **trace})
+                    layout.draw(page, chip["block"], x + CHIP_PAD_X, y + (CHIP_H - chip["block"].height) // 2,
+                                "briefing_ticker" if index == 0 else "briefing_badge", **trace)
+                    x = box[2] + CHIP_GAP
+                y += CHIP_H + 8
+            continue
+        if row["kind"] == "text":
+            layout.draw(page, row["block"], left + CARD_PAD, y, row["label"], **trace)
+            y += row["height"]
+            continue
+        field = row["field"]
+        layout.draw(page, field["head"], left + CARD_PAD, y, row["label"], **trace)
+        layout.draw(page, field["body"], left + CARD_PAD + field["head_width"] + 10, y, row["label"] + "_body", **trace)
+        y += row["height"]
+    return top + height
+
+
+def _slice_text(block, start, end):
+    lines, boxes = block.lines[start:end], block.boxes[start:end]
+    height = (len(lines) - 1) * block.step + boxes[-1][3] - boxes[-1][1]
+    return _Text(lines, boxes, block.size, block.role, block.color, height, block.step, False)
+
+
+def _tally_segments(marks, cards):
+    counts = {state: sum(card["state"] == state for card in cards) for state in marks}
+    states = ["POSITIVE", "NEGATIVE"] + (["MIXED"] if counts["MIXED"] else []) + ["WATCH"]
+    return [(f"{counts[state]} {marks[state][2].title()} {marks[state][0]}", marks[state][1]) for state in states]
+
+
+def _header_notes(feed):
+    notes = []
+    state = (feed.get("freshness") or {}).get("state", "UNKNOWN")
+    if state != "CURRENT":
+        notes.append(_freshness(feed, plain=True).split(" · ")[0])
+    collection = feed["collection"]["status"]
+    if collection == "PARTIAL":
+        notes.append("Some sources failed to read")
+    elif collection == "FAILED":
+        notes.append("Collection failed · themes may be incomplete")
+    elif collection != "OK":
+        notes.append("Source coverage unknown")
+    return notes
+
+
+def _header_blocks(layout, feed, segments, notes, first):
+    blocks = []
+    y = 44
+    if feed["is_fixture"]:
+        block = layout.text(model.FIXTURE_LABEL, INNER_WIDTH, 26, "bold", "social")
+        blocks.append({"block": block, "label": "fixture", "x": MARGIN, "y": y})
+        y += block.height + 14
+    if not first:
+        block = layout.text("Market Catalyst Radar · continued", INNER_WIDTH, 28, "bold", "secondary")
+        blocks.append({"block": block, "label": "brand", "x": MARGIN, "y": y})
+        return blocks, y + block.height + 22
+    brand = layout.text("MARKET CATALYST RADAR", 640, 36, "bold", "text")
+    stamp = layout.text(_time(feed["generated_at"], model.SGT, True) + " SGT", INNER_WIDTH - 640, 24, "regular", "muted")
+    blocks.append({"block": brand, "label": "brand", "x": MARGIN, "y": y})
+    blocks.append({"block": stamp, "label": "capture_time", "x": WIDTH - MARGIN - (stamp.boxes[0][2] - stamp.boxes[0][0]), "y": y + 8})
+    y += max(brand.height, stamp.height + 8) + 18
+    x = MARGIN
+    for index, (text, color) in enumerate(segments):
+        if index:
+            sep = layout.text("  ·  ", 200, 26, "regular", "muted")
+            blocks.append({"block": sep, "label": "tally", "x": x, "y": y})
+            x += sep.boxes[0][2] - sep.boxes[0][0]
+        block = layout.text(text, INNER_WIDTH, 28, "bold", color)
+        blocks.append({"block": block, "label": "tally", "x": x, "y": y})
+        x += block.boxes[0][2] - block.boxes[0][0]
+    y += 38
+    for note in notes:
+        block = layout.text(note, INNER_WIDTH, 24, "bold", "social", 2)
+        blocks.append({"block": block, "label": "warning", "x": MARGIN, "y": y})
+        y += block.height + 8
+    return blocks, y + 14
+
+
+def _blank_page(height):
+    image = Image.new("RGB", (WIDTH, height), PALETTE["page"])
+    return {"image": image, "draw": ImageDraw.Draw(image), "blocks": [], "height": height}
+
+
+def _plan_briefing_pages(cards, top_first, top_rest):
+    pages, page, cursor = [], {"items": [], "starts": 0, "bottom": top_first}, top_first
+
+    def close(next_top):
+        nonlocal page, cursor
+        page["bottom"] = cursor
+        pages.append(page)
+        page = {"items": [], "starts": 0}
+        cursor = next_top
+
+    for card in cards:
+        rows, start = card["rows"], 0
+        while start < len(rows):
+            continued = start > 0
+            if page["starts"] >= CARD_PER_PAGE and page["items"]:
+                close(top_rest)
+            while True:
+                gap = CARD_GAP if page["items"] else 0
+                head = 0 if continued or card.get("heading") is None else card["heading"].height + 12
+                avail = CARD_CONTENT_BOTTOM - cursor - gap - head
+                stop = len(rows)
+                height = _frame_height(card, start, stop)
+                if height > avail:
+                    stop = next((end for end in range(len(rows) - 1, start, -1) if _frame_height(card, start, end) <= avail), start)
+                    if stop - start < MIN_SPLIT_ROWS:
+                        stop = start
+                    if stop > start:
+                        height = _frame_height(card, start, stop)
+                    elif page["items"]:
+                        close(top_rest)
+                        continue
+                    else:
+                        raise ValueError("BRIEFING_TEXT_CANNOT_FIT")
+                page["items"].append((card, start, stop, head, cursor + gap))
+                cursor += gap + head + height
+                break
+            if not continued:
+                page["starts"] += 1
+            start = stop
+    page["bottom"] = cursor
+    pages.append(page)
+    return pages
+
+
+def _render_briefing_pages(layout, fonts, feed, output_dir, omitted):
+    marks = _card_marks(fonts)
+    alerts = {alert["story_id"]: alert for alert in feed["alerts"]}
+    cards = [_briefing_card(layout, item, alerts, marks) for item in _briefing_order(feed, alerts)]
+    social = [card for card in cards if card["social"]]
+    if social and len(social) < len(cards):
+        social[0]["heading"] = layout.text("Online posts — not confirmed", INNER_WIDTH, 26, "bold", "social")
+    notes = _header_notes(feed)
+    first_header = _header_blocks(layout, feed, _tally_segments(marks, cards), notes, True)
+    rest_header = _header_blocks(layout, feed, [], notes, False)
+    plan = _plan_briefing_pages(cards, first_header[1], rest_header[1])
+    result = []
+    for index, page in enumerate(plan, 1):
+        height = min(HEIGHT, page["bottom"] + 40 + FOOTER_RULE)
+        image = _blank_page(height)
+        image["draw"].rectangle((MARGIN, 24, MARGIN + 80, 29), fill=PALETTE["accent"])
+        for spec in (first_header if index == 1 else rest_header)[0]:
+            layout.draw(image, spec["block"], spec["x"], spec["y"], spec["label"])
+        for card, start, stop, head, y in page["items"]:
+            if head:
+                layout.draw(image, card["heading"], MARGIN, y, "section", section="social")
+            _paint_frame(layout, image, card, y + head, card["rows"][start:stop], start > 0)
+        image["draw"].line((MARGIN, height - FOOTER_RULE, WIDTH - MARGIN, height - FOOTER_RULE), fill=PALETTE["border"], width=2)
+        reference = layout.text(f"{omitted} other {'story' if omitted == 1 else 'stories'} in the full report", INNER_WIDTH, 28, color="secondary")
+        layout.draw(image, reference, MARGIN, height - FOOTER_LINES[0], "report_reference")
+        stamp = layout.text(f"INFORMATION ONLY   /   PAGE {index:02d} OF {len(plan):02d}", INNER_WIDTH, 28, "bold", "accent")
+        layout.draw(image, stamp, MARGIN, height - FOOTER_LINES[1], "page_number")
+        buffer = io.BytesIO()
+        image["image"].save(buffer, format="PNG", optimize=False, compress_level=9)
+        filename = "catalyst_infographic.png" if index == 1 else f"catalyst_infographic_{index:03d}.png"
+        result.append({"path": Path(output_dir) / filename, "data": buffer.getvalue(), "blocks": image["blocks"], "height": height})
+    return result
+
+
+def _empty_message(feed, key, total):
+    if total:
+        usable = sum(model.section(a) == key and model.briefing_copy(a)["exclusion_reason"] is None for a in feed["alerts"])
+        if not usable:
+            return f"{total} captures lack usable briefing detail; retained in the report."
+        return f"{usable} eligible stories outside the display limit. See full report."
+    status = feed["collection"]["status"]
+    sources = feed["collection"]["sources"]
+    relevant_types = {"SOCIAL"} if key == "social" else {"NEWS", "PRIMARY"}
+    relevant = [source for source in sources if source.get("source_type") in relevant_types]
+    kind = "Social" if key == "social" else "Non-social"
+    if status in {"OK", "PARTIAL"} and any(source.get("source_type") for source in sources):
+        if not relevant:
+            return f"{kind} source coverage is unknown. No absence claim is possible."
+        available = [source for source in relevant if source["status"] != "DISABLED"]
+        if not available:
+            return f"Unavailable: {kind.lower()} sources are disabled. No absence claim is possible."
+        if not any(source["status"] == "OK" for source in available):
+            return f"Unavailable: {kind.lower()} source captures failed or are unknown."
+    if status == "OK":
+        return "No matching stories in this successful sampled scan."
+    if status == "PARTIAL":
+        return "No captured matches. Some sources unavailable; coverage is partial."
+    if status == "FAILED":
+        return "Unavailable: collection failed. An empty section is not evidence of no news."
+    return "Coverage unknown. No reliable absence claim is possible."
+
+
+def _fence(value, language="text"):
+    text = str(value)
+    longest = max((len(match.group()) for match in re.finditer(r"`+", text)), default=0)
+    delimiter = "`" * max(3, longest + 1)
+    return f"{delimiter}{language}\n{text}" + ("" if text.endswith("\n") else "\n") + f"{delimiter}\n"
+
+
+def _json(value):
+    return _fence(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False), "json")
+
+
+def _time_inventory(value, path="feed"):
+    result = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            result.extend(_time_inventory(item, f"{path}.{key}"))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            result.extend(_time_inventory(item, f"{path}[{index}]"))
+    elif isinstance(value, str) and re.match(r"^\d{4}-\d\d-\d\dT", value):
+        try:
+            timestamp = model.timestamp(value)
+        except model.FeedError:
+            pass
+        else:
+            result.append(f"{path}\n  UTC {timestamp.isoformat()}\n  SGT {timestamp.astimezone(model.SGT).isoformat()}")
+    return result
+
+
+def _report(feed, selected, mix, fonts, limits, displayed, omitted):
+    parts = ["# Market Catalyst Radar\n", "Information only. No recommendations, orders, price targets or probability forecast.\n"]
+    if feed["is_fixture"]:
+        parts.append(f"**{model.FIXTURE_LABEL}**\n")
+    if "briefing" in feed:
+        alerts_by_id = {alert["story_id"]: alert for alert in feed["alerts"]}
+        card_numbers = {"B-" + model.digest(item)[:10].upper(): index
+                        for index, item in enumerate(_briefing_order(feed, alerts_by_id), 1)}
+        parts.extend(["## Concise briefing — Qoder synthesis\n", "Agent-written paraphrases of captured source claims, not independently verified facts. Context is explanatory, not a price forecast. Exact quotes and the original captures follow. Quote matching verifies traceability, not whether a paraphrase is correct. Multiple reports do not prove independent confirmation.\n"])
+        for item in feed["briefing"]["items"]:
+            reference = "B-" + model.digest(item)[:10].upper()
+            parts.extend([f"### {reference} — Card {card_numbers[reference]} — {SECTIONS[briefing.item_section(item, alerts_by_id)]}\n", _fence(item["title"])])
+            for fact in item["facts"]:
+                parts.extend(["#### What happened — attributed claim\n", _fence(fact["text"])])
+            parts.extend(["#### Editorial priority — not a trading signal\n", _fence(item["priority"]),
+                          "#### Why included — Qoder judgement\n", _fence(item["why_selected"]),
+                          "#### What could change — Qoder analysis\n", _fence(item["why_it_matters"]),
+                          "#### Watch next — evidence checkpoint\n", _fence(item["watch_next"]),
+                          "#### Still unclear\n", _fence(item["uncertainty"])])
+        parts.append("## Synthesis evidence and attribution\n")
+        for item in feed["briefing"]["items"]:
+            reference = "B-" + model.digest(item)[:10].upper()
+            parts.append(f"### {reference} — Card {card_numbers[reference]}\n")
+            for fact in item["facts"]:
+                for ref in fact["evidence"]:
+                    alert = alerts_by_id[ref["story_id"]]
+                    parts.extend([f"#### Evidence — {_story_reference(alert)}\n", _fence(ref["quote"]),
+                                  _json({"story_id": alert["story_id"], "source": alert["source_name"], "url": alert["source_url"], "published": _dual(alert["published_at"]), "provenance": alert["provenance"]})])
+    parts.extend(["## Reader's briefing\n", "The selected source records below retain the complete captured headline and summary, followed by explanatory context and limits. Feed/post text is not necessarily the full article. Missing details are not invented.\n"])
+    exclusions = [{"story_id": a["story_id"], "reason": model.briefing_copy(a)["exclusion_reason"]} for a in feed["alerts"] if model.briefing_copy(a)["exclusion_reason"]]
+    for key, alerts in selected.items():
+        for alert in alerts:
+            copy = model.briefing_copy(alert)
+            context = alert.get("context", {})
+            terms = [meaning for pattern, meaning in GLOSSARY if re.search(pattern, copy["headline"] + " " + copy["summary"], re.I)]
+            parts.extend([f"### {_story_reference(alert)} — {SECTIONS[key]}\n",
+                          "#### What happened — source claim\n", _fence(copy["headline"] + ("\n\n" + copy["summary"] if copy["summary"] else "")),
+                          "#### Why it matters — context, not a forecast\n",
+                          _fence((alert["impact_explanation"] + "\n\n" if alert["potential_impact"] != "UNKNOWN" and context.get("note") else "") + context.get("note", alert["impact_explanation"])),
+                          *(["#### Plain English\n", _fence(" ".join(terms))] if terms else []),
+                          "#### What remains uncertain\n",
+                          _fence(({"HEADLINE_ONLY": "Only a headline was supplied; underlying detail was not captured. ", "SOCIAL_POST": "Only the social post was captured, not its supporting sources. "}.get(copy["detail_state"], "")) + context.get("uncertainty", "This claim alone does not establish the eventual business or market effect.")),
+                          _json({"source": alert["source_name"], "provenance": alert["provenance"], "verification": alert["verification_state"],
+                                 "published": _dual(alert["published_at"]), "source_url": alert["source_url"], "potential_impact": alert["potential_impact"]})])
+    parts.extend(["## Captures not suitable for a standalone briefing\n", _json(exclusions),
+                  "These records remain in the complete capture archive below; exclusion does not mean that no news occurred.\n"])
+    parts.extend([
+        "## Capture, coverage and selection\n",
+        _json({key: value for key, value in feed.items() if key not in {"alerts", "collection"}}),
+        _json({"content_id": model.content_id(feed), "display_limits": limits, "displayed_stories": displayed,
+               "omitted_stories": omitted, "full_feed_story_mix": mix}),
+        "The classified-story mix denominator is positive plus negative **non-social** deduplicated stories in the complete feed, before display selection. Social and mixed/neutral/unknown stories are excluded. This is not market-wide sentiment or a forecast. A zero denominator is neutral.\n",
+        "## Ranking and interpretation convention\n",
+        ("Qoder selects up to six evidence-linked themes from the captured candidates. Every theme requires an editorial priority, a reason for inclusion, a possible consequence and an evidence checkpoint. LEAD and WATCH rank attention, not price direction, truth or confidence. Structural validation cannot prove that the reasoning is sound or the story is worthwhile; those require editorial review. The image selection contains the original records cited by those themes, rather than applying the default per-section source-card limits. Combining related reports into a theme does not change source records, classifications or deduplication, and does not establish independent confirmation. No calibrated score, materiality estimate or probability is invented.\n" if "briefing" in feed else "Selection uses model.select_alerts. Within each section, model.ranked places market-study promotions last, prefers explicit headline symbols or evidenced market-wide scope, then reported news over commentary, publication time descending (unknown time uses epoch zero), PRIMARY_SOURCE provenance and story_id ascending. Watchlist/market news and social selection prefer distinct company/topic groups before filling remaining slots; this is display diversity, not deduplication. No calibrated score, materiality estimate or probability is invented. Deduplication and update evidence are retained in origin/member records; the renderer does not regroup or reclassify them.\n"),
+        "Social/rumour stories appear exclusively in Social mentions, even with a directional interpretation. Selected mixed, neutral and unknown non-social stories appear in Watchlist & market news without forcing a direction; the remainder stay in this report. Classification method and reference are reproduced for each story. Optional context notes explain topic relevance, not a directional forecast. Symbols are explicit source mentions, not asserted causal targets. PRIMARY SOURCE describes provenance, not certainty of a price effect; verification is separate and its references are retained. No social spike or trend is inferred from missing measurements.\n",
+        ("Each card below carries a stable B- theme reference and the Card number shown by image order (Card 1 is the first card on the first image). Synthesis evidence maps it to R- source-story references, exact captured quotes, source URLs and publication dates. Complete source text and member captures remain below; no URL is fetched by the renderer.\n" if "briefing" in feed else "Each image card carries a stable R- story reference. Find that reference below for the complete source text, source URL and member captures; no URL is fetched by the renderer.\n"),
+        "## Source statuses and collection evidence\n", _json(feed["collection"]),
+        "## Limitations\n", _json(feed.get("limitations", [])),
+        "Collection is a bounded sample, not exhaustive market coverage. Unknown counts and unavailable timestamps remain unknown. Capture age is assessed by the caller under the recorded freshness policy; a recent capture does not imply a recent publication. The renderer does not reassess age or substitute a new clock time.\n",
+        _fence(_freshness(feed)),
+    ])
+    state = feed["collection"]["status"]
+    parts.append({"OK": "The enabled sampled sources completed successfully; empty sections indicate no captured matching stories, not no market news.\n",
+                  "PARTIAL": "Some sources were unavailable. Empty sections cannot establish absence of stories.\n",
+                  "FAILED": "Collection failed. This is an unavailable-data briefing, not a successful no-news scan.\n",
+                  "UNKNOWN": "Collection coverage is unknown. No absence claim is supported.\n"}[state])
+    parts.extend([
+        (f"{displayed} source records inform {len(feed['briefing']['items'])} agent-written themes; {omitted} records are not cited in those themes. Images contain concise paraphrases, not the complete original source text. All {len(feed['alerts'])} records and all member captures remain below.\n" if "briefing" in feed else f"{omitted} stories are not displayed in images because of briefing-quality checks, section eligibility or configured display limits; all {len(feed['alerts'])} stories and all member captures are retained below. Selected headline and summary text is preserved across image continuations without ellipsis clipping. It is the complete captured feed/post text for those fields, not a claim of full-article access.\n"),
+        "### Text safety and font coverage\n",
+        "All external text, source URLs, account names and metadata are inert literal data in dynamically delimited code fences, not instructions or active HTML/Markdown. No stored link is fetched. The original Unicode text is preserved here. Unsupported image glyphs and control characters use visible [U+XXXX] labels rather than missing-glyph boxes or silent removal. Image whitespace is normalised; source whitespace is retained below.\n",
+        _json(fonts),
+        "## Timestamps in UTC and SGT\n", _fence("\n".join(_time_inventory(feed))),
+        "## Complete stories and member captures\n",
+    ])
+    selected_ids = {alert["story_id"] for alerts in selected.values() for alert in alerts}
+    for index, alert in enumerate(model.ranked(feed["alerts"]), 1):
+        key = model.section(alert)
+        parts.append(f"### Story {index:03d} — {_story_reference(alert)} — {SECTIONS[key]}\n")
+        parts.append(("Cited in the image synthesis; original text below.\n" if "briefing" in feed else "Displayed in images.\n") if alert["story_id"] in selected_ids else "Full-report only.\n")
+        for field, heading in (("headline", "Headline"), ("summary", "Source summary (not independently verified)"), ("impact_explanation", "Supplied impact explanation"), ("full_text", "Complete captured text — not necessarily a full article")):
+            parts.extend([f"#### {heading}\n", _fence(alert[field])])
+        parts.extend(["#### Provenance, source URL, classification and all remaining metadata\n",
+                      _json({key: value for key, value in alert.items() if key not in {"headline", "summary", "impact_explanation", "full_text", "members"}})])
+        for member_index, member in enumerate(alert["members"], 1):
+            parts.extend([f"#### Member capture {member_index:03d}\n", _json(member)])
+            if isinstance(member, dict) and isinstance(member.get("full_text"), str):
+                parts.append(_fence(member["full_text"]))
+    return "\n".join(parts)
+
+
+TIER_ORDER = ("WIRE", "AGGREGATOR", "RUMOR")
+TIER_TAG = {"AGGREGATOR": "UNCONFIRMED", "RUMOR": "RUMOR"}
+DEFAULT_RENDER = {"engine": "auto", "cards": 5, "css_width": web.CSS_WIDTH, "scale": web.SCALE}
+
+
+SHORT_PUBLISHER = {"Yahoo Finance": "Yahoo", "Guardian Business": "Guardian", "Bank of England": "BoE"}
+
+
+def _publisher(name: str) -> str:
+    base = (name.split(" / ")[0] or name).replace(" RSS", "").strip()
+    base = re.sub(r"^Telegram\s+", "", base)
+    return SHORT_PUBLISHER.get(base, base)
+
+
+def _alert_tier(alert: dict) -> str:
+    tier = alert.get("credibility", {}).get("tier")
+    if tier in TIER_ORDER:
+        return tier
+    return "RUMOR" if model.section(alert) == "social" else "WIRE"
+
+
+def _card_pills(alerts: dict, ids: list[str]) -> tuple[list[str], list[str]]:
+    tally = {}
+    for key in ids:
+        alert = alerts[key]
+        selection = alert.get("selection", {})
+        named = set(alert["symbols"]) - set((selection.get("ticker_basis") or {}).get("inferred", []))
+        ranked_symbols = alert["potential_impact"] in {"POSITIVE", "NEGATIVE", "MIXED"}
+        ordered = list(dict.fromkeys((selection.get("headline_symbols") or []) + alert["symbols"]))
+        for rank, symbol in enumerate(ordered):
+            entry = tally.setdefault(symbol, [0, rank, False, False])
+            entry[0] += 1
+            entry[1] = min(entry[1], rank)
+            entry[2] = entry[2] or symbol in named
+            entry[3] = entry[3] or ranked_symbols
+    macro = any(alerts[key].get("scope") == "MARKET_WIDE" for key in ids)
+    if not tally:
+        return (["$MACRO"] if macro else []), []
+    ordered = sorted(tally, key=lambda symbol: (-tally[symbol][0], not tally[symbol][3], tally[symbol][1], symbol))
+    chosen = ordered[:2 if macro else 3]
+    if macro:
+        chosen.insert(0, "MACRO")
+    inferred = [symbol for symbol in chosen if symbol != "MACRO" and not tally[symbol][2]]
+    return ["$" + symbol for symbol in chosen], inferred
+
+
+def _card_direction(alerts: dict, ids: list[str]) -> str:
+    impacts = {alerts[key]["potential_impact"] for key in ids} - {"UNKNOWN"}
+    if impacts == {"POSITIVE"}:
+        return "POSITIVE"
+    if impacts == {"NEGATIVE"}:
+        return "NEGATIVE"
+    if impacts == {"POSITIVE", "NEGATIVE"}:
+        return "MIXED"
+    return "UNKNOWN"
+
+
+def _card_source(alerts: dict, ids: list[str]) -> str:
+    best = min(TIER_ORDER.index(_alert_tier(alerts[key])) for key in ids)
+    group = sorted((key for key in ids if TIER_ORDER.index(_alert_tier(alerts[key])) == best),
+                   key=lambda key: (alerts[key]["published_at"] or "", key), reverse=True)
+    tier = _alert_tier(alerts[group[0]])
+    names = list(dict.fromkeys(_publisher(alerts[key]["source_name"]) for key in group))
+    publisher = names[0] + (f" +{len(names) - 1}" if len(names) > 1 else "")
+    if tier != "WIRE":
+        return f"{TIER_TAG[tier]} · {publisher}"
+    newest = alerts[group[0]]["published_at"]
+    return f"{publisher} · {_time(newest, model.SGT, False)} SGT" if newest else publisher
+
+
+def _card_badge(alerts: dict, ids: list[str], social: bool) -> tuple[str, str | None, str | None]:
+    """Return the badge direction plus an explicit badge and accent override for social cards."""
+    direction = _card_direction(alerts, ids)
+    if not social:
+        return direction, None, None
+    ordered = sorted(ids, key=lambda key: (TIER_ORDER.index(_alert_tier(alerts[key])), key))
+    return direction, "RUMOR" if _alert_tier(alerts[ordered[0]]) == "RUMOR" else "UNVERIFIED", web.SOCIAL_ACCENT
+
+
+def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list[dict]]:
+    alerts = {alert["story_id"]: alert for alert in feed["alerts"]}
+    drafts = []
+    if "briefing" in feed:
+        for item in _briefing_order(feed, alerts):
+            ids = briefing.story_ids(item)
+            pills, inferred = _card_pills(alerts, ids)
+            social = briefing.item_section(item, alerts) == "social"
+            direction, badge, accent = _card_badge(alerts, ids, social)
+            drafts.append({"briefing_id": "B-" + model.digest(item)[:10].upper(), "priority": item["priority"],
+                           "story_ids": ids, "inferred_tickers": inferred, "social": social,
+                           "tickers": pills, "direction": direction, "badge": badge, "accent": accent,
+                           "headline": item["title"], "impact": item["why_it_matters"],
+                           "source": _card_source(alerts, ids),
+                           "watch_next": item["watch_next"], "uncertainty": item["uncertainty"]})
+    else:
+        selected = model.select_alerts(feed, limits)
+        for key in ("positive", "negative", "other", "social"):
+            for alert in selected[key]:
+                ids = [alert["story_id"]]
+                pills, inferred = _card_pills(alerts, ids)
+                social = model.section(alert) == "social"
+                direction, badge, accent = _card_badge(alerts, ids, social)
+                impact = alert["impact_explanation"] if alert["potential_impact"] != "UNKNOWN" else (
+                    alert.get("context", {}).get("note") or alert["impact_explanation"])
+                drafts.append({"briefing_id": "S-" + alert["story_id"][:10].upper(), "priority": "LEAD" if key in {"positive", "negative"} else "WATCH",
+                               "story_ids": ids, "inferred_tickers": inferred, "social": social,
+                               "tickers": pills, "direction": direction, "badge": badge, "accent": accent,
+                               "headline": alert["headline"],
+                               "impact": impact, "source": _card_source(alerts, ids),
+                               "watch_next": None, "uncertainty": None})
+    return drafts[:maximum], drafts[maximum:]
+
+
+def _web_meta(feed: dict, mix: dict, cards: list[dict], dropped: list[dict]) -> dict:
+    generated = model.timestamp(feed["generated_at"])
+    sources = [source for source in feed["collection"]["sources"] if source["status"] != "DISABLED"]
+    failed = sum(source["status"] == "FAILED" for source in sources)
+    denominator = mix["positive"] + mix["negative"]
+    note = (f"{denominator} of {len(feed['alerts'])} deduplicated stories met the directional evidence bar"
+            if denominator else "No story in this scan met the directional evidence bar")
+    footer = ["INFORMATION ONLY — NOT INVESTMENT ADVICE",
+              f"Captured {_time(feed['generated_at'], model.SGT)} SGT · {len(sources)} sources read"
+              + (f" · {failed} failed" if failed else "")]
+    if dropped:
+        footer.append(f"{len(dropped)} theme{'s' if len(dropped) > 1 else ''} kept in the report only")
+    footer.append("Audit trail: catalyst_brief.md")
+    return {"is_fixture": feed["is_fixture"], "up": mix["positive"], "down": mix["negative"], "denominator": denominator,
+            "split_note": note, "notes": _header_notes(feed), "generated_at": model.iso(generated),
+            "stamp": [_time(feed["generated_at"], model.SGT) + " SGT", _time(feed["generated_at"]) + " UTC"],
+            "footer": footer}
+
+
+def _render_web_page(feed: dict, output_dir: Path, limits: dict, options: dict) -> tuple[list[dict], dict]:
+    cards, dropped = _web_cards(feed, limits, options["cards"])
+    if not cards:
+        raise ValueError("NO_CARDS_TO_RENDER")
+    payload = web.render_sheet(cards, _web_meta(feed, model.story_mix(feed), cards, dropped), output_dir,
+                              css_width=options["css_width"], scale=options["scale"])
+    audit = {"engine": payload["engine"]["name"], "cards": len(cards), "sheet": payload["engine"],
+             "dropped_themes": [{"briefing_id": card["briefing_id"], "title": card["headline"]} for card in dropped],
+             "entries": [{"card_id": card["briefing_id"], "priority": card["priority"], "social": card["social"],
+                          "tickers": card["tickers"], "inferred_tickers": card["inferred_tickers"],
+                          "direction": card["direction"], "source_tag": card["source"], "story_ids": card["story_ids"]}
+                         for card in cards]}
+    payload["blocks"] = [{"kind": "card", "role": "web_card", "card_id": card["briefing_id"],
+                          "section": "social" if card["social"] else "news", "priority": card["priority"],
+                          "direction": card["direction"], "tickers": card["tickers"], "headline": card["headline"],
+                          "impact": card["impact"], "source": card["source"]} for card in cards]
+    return [payload], audit
+
+
+def render_feed(feed: dict, output_dir: Path, *, limits: dict | None = None,
+                regular_font: str | None = None, bold_font: str | None = None,
+                render_options: dict | None = None) -> dict:
+    model.validate_feed(feed)
+    effective_limits = dict(DEFAULT_LIMITS)
+    if limits is not None:
+        if not isinstance(limits, dict) or set(limits) - set(DEFAULT_LIMITS):
+            raise ValueError("INVALID_DISPLAY_LIMITS")
+        effective_limits.update(limits)
+    if any(type(value) is not int or value < 0 for value in effective_limits.values()):
+        raise ValueError("INVALID_DISPLAY_LIMITS")
+    options = dict(DEFAULT_RENDER)
+    if render_options is not None:
+        if not isinstance(render_options, dict) or set(render_options) - set(DEFAULT_RENDER):
+            raise ValueError("INVALID_RENDER_OPTIONS")
+        options.update(render_options)
+    if options["engine"] not in {"auto", "browser", "pillow"} or type(options["cards"]) is not int or not 1 <= options["cards"] <= 6:
+        raise ValueError("INVALID_RENDER_OPTIONS")
+    if (any(type(options[key]) is not int for key in ("css_width", "scale")) or not 320 <= options["css_width"] <= 1200
+            or not 1 <= options["scale"] <= 4 or options["css_width"] * options["scale"] != model.PAGE_WIDTH):
+        raise ValueError("INVALID_RENDER_OPTIONS")
+    selected = model.select_alerts(feed, effective_limits)
+    mix = model.story_mix(feed)
+    displayed = sum(len(alerts) for alerts in selected.values())
+    omitted = len(feed["alerts"]) - displayed
+    output_dir = Path(output_dir).resolve()
+    payloads, audit, typefaces = None, None, None
+    if options["engine"] != "pillow":
+        try:
+            payloads, audit = _render_web_page(feed, output_dir, effective_limits, options)
+            typefaces = audit["sheet"]
+        except (RuntimeError, ValueError, OSError) as error:
+            if options["engine"] == "browser":
+                raise
+            reason = str(error)
+            audit = {"fallback_reason": reason if re.fullmatch(r"[A-Z0-9_]+", reason) else type(error).__name__}
+    if payloads is None:
+        fonts = _Fonts(regular_font, bold_font)
+        layout = _Layout(fonts)
+        if "briefing" in feed:
+            payloads = _render_briefing_pages(layout, fonts, feed, output_dir, omitted)
+        else:
+            payloads = _render_source_pages(layout, feed, mix, displayed, omitted, output_dir, selected)
+        typefaces = fonts.manifest()
+        audit = {"engine": "pillow", "cards": None, "sheet": None, "dropped_themes": [], "entries": [], **(audit or {})}
+    report = _report(feed, selected, mix, typefaces, effective_limits, displayed, omitted)
+    result_pages = []
+    for page in payloads:
+        storage.atomic_write(page["path"], page["data"])
+        result_pages.append({"path": str(page["path"]), "width": page.get("width", WIDTH), "height": page["height"],
+                             "sha256": hashlib.sha256(page["data"]).hexdigest(), "blocks": page["blocks"]})
+    report_path = output_dir / "catalyst_brief.md"
+    storage.atomic_write(report_path, report)
+    return {"pages": result_pages, "report_path": str(report_path), "displayed_stories": displayed,
+            "omitted_stories": omitted, "content_id": model.content_id(feed), "font_info": typefaces, "renderer": audit,
+            "briefing_exclusions": [{"story_id": a["story_id"], "reason": model.briefing_copy(a)["exclusion_reason"]} for a in feed["alerts"] if model.briefing_copy(a)["exclusion_reason"]]}
+
+
+
+def _render_source_pages(layout, feed, mix, displayed, omitted, output_dir, selected):
+    pages = [_new_page(layout, feed, mix, displayed, omitted, True)]
+    for key in DEFAULT_LIMITS:
+        alerts = selected[key]
+        if not alerts:
+            if key == "other" or (key in {"positive", "negative"} and displayed and not mix[key]):
+                continue
+            label = {"positive": "Positive", "negative": "Negative", "social": "Social"}[key]
+            block = layout.text(f"{label} · {_empty_message(feed, key, mix[key])}", INNER_WIDTH - 22, 28)
+            page = pages[-1]
+            if page["y"] + block.height > CONTENT_BOTTOM:
+                page = _new_page(layout, feed, mix, displayed, omitted, False)
+                pages.append(page)
+            y = page["y"]
+            page["draw"].line((MARGIN, y, MARGIN, y + block.height), fill=PALETTE[key], width=3)
+            layout.draw(page, block, MARGIN + 16, y, "empty_state", section=key, story_id=None)
+            page["y"] += block.height + 16
+            continue
+        cards = [({"story_id": alert["story_id"], "story_reference": _story_reference(alert)}, *_card(layout, alert)) for alert in alerts]
+        heading_text = f"{SECTIONS[key]} · {len(alerts)} of {mix[key]}"
+        heading = layout.text(heading_text, INNER_WIDTH, 36, "bold", "text")
+        for index, (metadata, blocks, height) in enumerate(cards):
+            pending = list(blocks)
+            part = 0
+            while pending:
+                page = pages[-1]
+                need_heading = index == 0 or part > 0 or not any(b.get("section") == key for b in page["blocks"])
+                heading_space = heading.height + 16 if need_heading else 0
+                remaining = sum(b.height + 10 for _, b in pending) + 26
+                has_story = any(b.get("story_id") for b in page["blocks"])
+                if (has_story and page["y"] + heading_space + remaining > CONTENT_BOTTOM) or page["y"] + heading_space + 230 > CONTENT_BOTTOM:
+                    if len(pages) >= 64:
+                        raise ValueError("BRIEFING_PAGE_LIMIT_EXCEEDED")
+                    page = _new_page(layout, feed, mix, displayed, omitted, False)
+                    pages.append(page)
+                    need_heading, heading_space = True, heading.height + 16
+                if need_heading:
+                    layout.draw(page, heading, MARGIN, page["y"], "section", section=key, continuation=index > 0 or part > 0,
+                                selected_count=len(alerts), total_count=mix[key])
+                    page["y"] += heading_space
+                if part:
+                    continued = layout.text(f"{metadata['story_reference']} · Continued · " + ("Same source claim"), INNER_WIDTH, 28, "bold", "accent")
+                    layout.draw(page, continued, MARGIN, page["y"], "story_continuation", section=key, **metadata)
+                    page["y"] += continued.height + 12
+                capacity = CONTENT_BOTTOM - page["y"] - 26
+                more = remaining > capacity + 26
+                notice = layout.text("Continued on next page · Captured text preserved", INNER_WIDTH - 44, 28, color="accent")
+                if more:
+                    capacity -= notice.height + 20
+                chunk, used = [], 0
+                while pending:
+                    label, block = pending[0]
+                    if used + block.height + 10 <= capacity:
+                        chunk.append(pending.pop(0))
+                        used += block.height + 10
+                        continue
+                    if chunk and label not in {"headline", "summary"}:
+                        break
+                    count = 0
+                    for end in range(1, len(block.lines) + 1):
+                        candidate = _slice_text(block, 0, end)
+                        if used + candidate.height + 10 <= capacity:
+                            count = end
+                        else:
+                            break
+                    if count:
+                        piece = _slice_text(block, 0, count)
+                        chunk.append((label, piece))
+                        used += piece.height + 10
+                        pending[0] = (label, _slice_text(block, count, len(block.lines)))
+                    break
+                if not chunk:
+                    raise ValueError("BRIEFING_TEXT_CANNOT_FIT")
+                if pending:
+                    chunk.append(("continuation_notice", notice))
+                    used += notice.height + 10
+                y, height = page["y"], used + 26
+                page["draw"].rounded_rectangle((MARGIN, y, WIDTH - MARGIN, y + height), radius=14, fill=PALETTE["panel"], outline=PALETTE["border"], width=2)
+                color = PALETTE["accent"] if key == "other" else PALETTE[key]
+                page["draw"].rounded_rectangle((MARGIN, y + 17, MARGIN + 4, y + height - 17), radius=2, fill=color)
+                text_y = y + 18
+                for label, block in chunk:
+                    layout.draw(page, block, MARGIN + 22, text_y, label, section=key, card_part=part + 1, **metadata)
+                    text_y += block.height + 10
+                page["y"] += height + 19
+                part += 1
+        pages[-1]["y"] += 10
+    payloads = []
+    output_dir = Path(output_dir).resolve()
+    for index, page in enumerate(pages, 1):
+        page["draw"].line((MARGIN, 1232, WIDTH - MARGIN, 1232), fill=PALETTE["border"], width=2)
+        footer = layout.text(f"{omitted} more in full report · catalyst_brief.md", INNER_WIDTH, 28, color="secondary")
+        layout.draw(page, footer, MARGIN, 1250, "report_reference")
+        footer = layout.text(f"INFORMATION ONLY   /   PAGE {index:02d} OF {len(pages):02d}", INNER_WIDTH, 28, "bold", "accent")
+        layout.draw(page, footer, MARGIN, 1292, "page_number")
+        buffer = io.BytesIO()
+        page["image"].save(buffer, format="PNG", optimize=False, compress_level=9)
+        filename = "catalyst_infographic.png" if index == 1 else f"catalyst_infographic_{index:03d}.png"
+        payloads.append({"path": output_dir / filename, "data": buffer.getvalue(), "blocks": page["blocks"], "height": HEIGHT})
+    return payloads
+

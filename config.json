@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "mode": "INFORMATION_ONLY",
+  "watchlist": ["NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "AMD", "GOOGL", "SPY", "QQQ", "BTC", "ETH", "AVGO", "TSM", "COIN"],
+  "source_ids": ["fed", "bls_jobs", "boe", "fdic", "yahoo_finance", "cnbc", "bbc_business", "guardian_business", "coindesk", "cointelegraph", "decrypt", "telegram_financialjuice", "telegram_watcherguru"],
+  "disabled_source_reasons": {
+    "bea": "Disabled after 2026-12-07 live check: HTTP 406; no access bypass attempted.",
+    "telegram_walter": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown.",
+    "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown."
+  },
+  "lookback_hours": 48,
+  "max_feed_age_minutes": 90,
+  "limits": {"positive": 4, "negative": 4, "other": 4, "social": 3},
+  "fonts": {"regular": null, "bold": null},
+  "render": {"engine": "auto", "cards": 5, "css_width": 540, "scale": 2},
+  "schedule": {
+    "enabled": false,
+    "execution": "cloud",
+    "cron": "0 9 * * *",
+    "timezone": "Asia/Singapore",
+    "max_runs_per_day": 1,
+    "model_usage": "Qoder credits approved for one analysed briefing daily and one setup test; usage-dependent cost",
+    "hosting": "Cloud deployment dep_00y62k9v6kj5s6154i2i created 2026-12-11 and PAUSED (paused_reason manual); activation still needs the uploaded code, owner-entered Telegram credentials and one verified run",
+    "deployment_id": "dep_00y62k9v6kj5s6154i2i"
+  }
+}

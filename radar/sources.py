@@ -133,6 +133,8 @@ def fetch(source: Source) -> bytes:
     if SOURCES.get(source.id) != source:
         raise SourceError("UNREGISTERED_SOURCE")
     opener = urllib.request.build_opener(AllowedRedirect(urlsplit(source.url).hostname), urllib.request.HTTPSHandler(context=tls_context()))
+    # The UA+Accept pair is load-bearing: bls.gov's Akamai edge answers 403 to the bare "CatalystRadar/1.0"
+    # agent but 200 to this exact request, measured 2026-12-14 from this machine and from the cloud sandbox.
     request = urllib.request.Request(source.url, headers={"User-Agent": "CatalystRadar/1.0 (information-only public-feed reader)", "Accept": "application/rss+xml, application/atom+xml, text/html, application/xml;q=0.9"})
     try:
         with opener.open(request, timeout=15) as response:

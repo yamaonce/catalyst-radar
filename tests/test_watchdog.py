@@ -34,6 +34,18 @@ class AssessmentTests(unittest.TestCase):
     def test_evidence_from_another_day_is_called_stale_not_delivered(self):
         self.assertEqual(self.verdict(date_sgt="2026-12-12")["verdict"], "EVIDENCE_STALE")
 
+    def test_a_run_the_platform_marked_failed_is_its_own_verdict(self):
+        verdict = self.verdict(run_error="TimeoutError")
+        self.assertEqual((verdict["verdict"], verdict["detail"]), ("RUN_FAILED", "cloud run reported TimeoutError"))
+
+    def test_a_clean_run_without_a_readable_receipt_is_not_called_missing(self):
+        # An automation turn can see the run finished but not read its final message. Absence of
+        # a locally visible message_id is not evidence that Telegram stayed silent.
+        verdict = self.verdict(delivery_status="RUN_COMPLETED", message_ids=None)
+        self.assertEqual((verdict["verdict"], verdict["detail"]),
+                         ("RUN_COMPLETED_UNVERIFIED",
+                          "run finished without a platform error; no receipt readable from this environment"))
+
     def test_malformed_evidence_is_refused(self):
         for bad in ({}, {"schema_version": 2, "date_sgt": "2026-12-13"}, {"schema_version": 1, "date_sgt": "13-12-2026"},
                     {"schema_version": 1, "date_sgt": "2026-12-13T00:00:00+08:00"}, None, []):
@@ -104,6 +116,23 @@ class ArchiveAndAlertTests(unittest.TestCase):
         result, notice = self.record(day_end=True)
         self.assertEqual((result["verdict"], result["alert_reason"], result["alert"], notice.call_count), ("DELIVERED", None, None, 0))
 
+    def test_the_archive_keeps_the_reason_code_and_path_it_was_written_with(self):
+        result, _ = self.record({**EVIDENCE, "run_found": False})
+        stored = json.loads(Path(result["archive_path"]).read_text())["watchdog"]
+        # The snapshot is taken before the channel is touched, so an alert-less reader of the
+        # archive still learns which reason code this verdict produced.
+        self.assertEqual((stored["alert_reason"], stored["archive_path"]), ("WATCHDOG_NO_RUN_TODAY", result["archive_path"]))
+
+    def test_an_errored_run_alerts_with_its_own_reason_code(self):
+        result, notice = self.record({**EVIDENCE, "run_error": "ContainerExit", "delivery_status": "RUN_COMPLETED"})
+        self.assertEqual((result["verdict"], notice.call_args.args[2]), ("RUN_FAILED", "WATCHDOG_RUN_FAILED"))
+
+    def test_a_clean_run_without_a_receipt_archives_without_alerting(self):
+        result, notice = self.record({**EVIDENCE, "delivery_status": "RUN_COMPLETED", "message_ids": []})
+        self.assertEqual((result["verdict"], result["alert"], result["alert_reason"], notice.call_count),
+                         ("RUN_COMPLETED_UNVERIFIED", None, None, 0))
+        self.assertTrue(Path(result["archive_path"]).exists())
+
     def test_the_alert_flag_suppresses_the_channel_without_changing_the_verdict(self):
         result, notice = self.record({**EVIDENCE, "run_found": False}, notify=False)
         self.assertEqual((result["verdict"], result["alert"]["status"], notice.call_count), ("NO_RUN_TODAY", "NOT_REQUESTED", 0))
@@ -137,6 +166,10 @@ class CommandTests(unittest.TestCase):
         code, result, notice = self.run_watchdog({**EVIDENCE, "run_found": False})
         self.assertEqual((code, result["verdict"], result["alert"]["status"]), (3, "NO_RUN_TODAY", "SENT"))
         self.assertEqual(notice.call_args.args[0], self.root / "state")
+
+    def test_an_unreadable_receipt_exits_two_and_alerts_nobody(self):
+        code, result, notice = self.run_watchdog({**EVIDENCE, "delivery_status": "RUN_COMPLETED", "message_ids": []})
+        self.assertEqual((code, result["verdict"], notice.call_count), (2, "RUN_COMPLETED_UNVERIFIED", 0))
 
     def test_bad_evidence_fails_locally_with_no_archive_and_no_channel(self):
         path = self.root / "evidence.json"

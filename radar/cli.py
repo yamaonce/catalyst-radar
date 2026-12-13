@@ -179,7 +179,11 @@ def main(argv=None) -> int:
             path = args.evidence if args.evidence.is_absolute() else root / args.evidence
             result = record(root, read_json(path), datetime.now(timezone.utc), notify=not args.no_alert, day_end=args.day_end)
             print(json.dumps(result, indent=2))
-            return 0 if result["verdict"] == "DELIVERED" else 3
+            if result["verdict"] == "DELIVERED":
+                return 0
+            # A clean run whose receipt this environment cannot read is not a silent day: the
+            # publishing run posts its own failure notice, so this stays a warning, not an alert.
+            return 2 if result["verdict"] == "RUN_COMPLETED_UNVERIFIED" else 3
         if args.command in {"run", "render"}:
             path = getattr(args, "feed", None)
             if path and not path.is_absolute():

@@ -475,6 +475,31 @@ def briefing_metadata(record: dict, watchlist: list[str]) -> dict:
     return result
 
 
+PUBLISHER_BY_HOST = {
+    "thestreet.com": "TheStreet", "fool.com": "The Motley Fool", "tikr.com": "TIKR",
+    "cnbc.com": "CNBC", "coindesk.com": "CoinDesk", "reuters.com": "Reuters",
+    "theguardian.com": "The Guardian", "bankofengland.co.uk": "Bank of England",
+    "bls.gov": "U.S. Bureau of Labor Statistics", "sec.gov": "U.S. SEC EDGAR",
+    "yahoo.com": "Yahoo Finance",
+}
+
+
+def publisher_name(record: dict, source: Source) -> str:
+    """The outlet that wrote the story, kept separate from the feed that delivered it.
+
+    Aggregator feeds (Yahoo Finance RSS) carry other outlets' articles, so the feed name
+    is the discovery channel only; the article URL host names the publisher.
+    """
+    if source.kind == "PRIMARY":
+        return source.name
+    host = (urlsplit(record.get("source_url") or "").hostname or "").lower()
+    host = host[4:] if host.startswith("www.") else host
+    if host == "t.me":
+        handle = (record.get("source_url") or "").rstrip("/").rsplit("/", 1)[0].rsplit("/", 1)[-1]
+        return "@" + handle if handle else source.name
+    return PUBLISHER_BY_HOST.get(host, host or source.name)
+
+
 def normalize(record: dict, source: Source, captured: str, watchlist: list[str], observations: dict) -> dict:
     key = source.id + ":" + record["key"]
     first = observations.setdefault(key, captured)
@@ -486,6 +511,7 @@ def normalize(record: dict, source: Source, captured: str, watchlist: list[str],
         "alert_id": digest(key)[:24], "story_id": digest(origin)[:24], "origin_ref": origin,
         "symbols": symbols, "scope": source.scope if not symbols else "SYMBOL", "headline": record["headline"],
         "summary": record["summary"], "full_text": record["full_text"], "source_name": source.name,
+        "publisher": publisher_name(record, source), "discovery_channel": source.name,
         "source_id": source.id, "source_type": source.kind, "source_url": record["source_url"],
         "published_at": record["published_at"], "first_observed_at": first,
         "provenance": {"PRIMARY": "PRIMARY_SOURCE", "NEWS": "NEWS_REPORT", "SOCIAL": "SOCIAL_RUMOUR"}[source.kind],

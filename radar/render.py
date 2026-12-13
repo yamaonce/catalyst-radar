@@ -794,20 +794,41 @@ def _report(feed, selected, mix, fonts, limits, displayed, omitted):
                                   _json({"story_id": alert["story_id"], "source": alert["source_name"], "url": alert["source_url"], "published": _dual(alert["published_at"]), "provenance": alert["provenance"]})])
     parts.extend(["## Reader's briefing\n", "The selected source records below retain the complete captured headline and summary, followed by explanatory context and limits. Feed/post text is not necessarily the full article. Missing details are not invented.\n"])
     exclusions = [{"story_id": a["story_id"], "reason": model.briefing_copy(a)["exclusion_reason"]} for a in feed["alerts"] if model.briefing_copy(a)["exclusion_reason"]]
+    alerts_by_id = {alert["story_id"]: alert for alert in feed["alerts"]}
+    events_by_id = {event["event_id"]: event for event in (feed.get("events") or {}).get("events") or []}
+    story_events = {story: event for event in events_by_id.values() for story in event["story_ids"]}
     for key, alerts in selected.items():
         for alert in alerts:
             copy = model.briefing_copy(alert)
             context = alert.get("context", {})
             terms = [meaning for pattern, meaning in GLOSSARY if re.search(pattern, copy["headline"] + " " + copy["summary"], re.I)]
+            why = ((alert["impact_explanation"] + "\n\n" if alert["potential_impact"] != "UNKNOWN" and context.get("note") else "")
+                   + context.get("note", ""))
+            event = story_events.get(alert["story_id"])
+            unknown = ({"HEADLINE_ONLY": "Only a headline was supplied; underlying detail was not captured. ",
+                        "SOCIAL_POST": "Only the social post was captured, not its supporting sources. "}.get(copy["detail_state"], "")
+                       + (event["confirmation_note"] if event else
+                          context.get("uncertainty", "This claim alone does not establish the eventual business or market effect.")))
             parts.extend([f"### {_story_reference(alert)} — {SECTIONS[key]}\n",
                           "#### What happened — source claim\n", _fence(copy["headline"] + ("\n\n" + copy["summary"] if copy["summary"] else "")),
-                          "#### Why it matters — context, not a forecast\n",
-                          _fence((alert["impact_explanation"] + "\n\n" if alert["potential_impact"] != "UNKNOWN" and context.get("note") else "") + context.get("note", alert["impact_explanation"])),
+                          *(["#### Why it matters — context, not a forecast\n", _fence(why)] if why.strip() else []),
                           *(["#### Plain English\n", _fence(" ".join(terms))] if terms else []),
                           "#### What remains uncertain\n",
-                          _fence(({"HEADLINE_ONLY": "Only a headline was supplied; underlying detail was not captured. ", "SOCIAL_POST": "Only the social post was captured, not its supporting sources. "}.get(copy["detail_state"], "")) + context.get("uncertainty", "This claim alone does not establish the eventual business or market effect.")),
+                          _fence(unknown),
                           _json({"source": alert["source_name"], "provenance": alert["provenance"], "verification": alert["verification_state"],
                                  "published": _dual(alert["published_at"]), "source_url": alert["source_url"], "potential_impact": alert["potential_impact"]})])
+    tier_rows = _tier_rows(feed, alerts_by_id, {alert["story_id"] for alerts in selected.values() for alert in alerts})
+    digest = [row for row in tier_rows if row["kind"] == "digest"]
+    unverified = [row for row in tier_rows if row["kind"] == "unverified"]
+    if digest:
+        parts.extend(["## Background digest — analysis, opinion and older context\n",
+                      "Listed rather than carded: context, commentary and older reporting, each labelled by kind. Complete text is in the archive below.\n"])
+        parts.extend(["- **%s** %s — %s\n" % (row["label"], row["headline"], row["source"]) for row in digest])
+    if unverified:
+        parts.extend(["## Unverified claims — attribution and the missing evidence\n",
+                      "Each claim keeps its carrier and names exactly which evidence is absent. Repetition does not confirm it.\n"])
+        parts.extend(["- %s — %s · %s\n" % (row["headline"], row["source"], events_by_id[row["event_id"]]["confirmation_note"])
+                      for row in unverified])
     parts.extend(["## Captures not suitable for a standalone briefing\n", _json(exclusions),
                   "These records remain in the complete capture archive below; exclusion does not mean that no news occurred.\n"])
     parts.extend([
@@ -836,7 +857,7 @@ def _report(feed, selected, mix, fonts, limits, displayed, omitted):
         "All external text, source URLs, account names and metadata are inert literal data in dynamically delimited code fences, not instructions or active HTML/Markdown. No stored link is fetched. The original Unicode text is preserved here. Unsupported image glyphs and control characters use visible [U+XXXX] labels rather than missing-glyph boxes or silent removal. Image whitespace is normalised; source whitespace is retained below.\n",
         _json(fonts),
         "## Timestamps in UTC and SGT\n", _fence("\n".join(_time_inventory(feed))),
-        "## Complete stories and member captures\n",
+        "## Searchable archive — complete stories and member captures\n",
     ])
     selected_ids = {alert["story_id"] for alerts in selected.values() for alert in alerts}
     for index, alert in enumerate(model.ranked(feed["alerts"]), 1):
@@ -929,7 +950,7 @@ def _card_source(alerts: dict, ids: list[str]) -> str:
     group = sorted((key for key in ids if TIER_ORDER.index(_alert_tier(alerts[key])) == best),
                    key=lambda key: (alerts[key]["published_at"] or "", key), reverse=True)
     tier = _alert_tier(alerts[group[0]])
-    names = list(dict.fromkeys(_publisher(alerts[key]["source_name"]) for key in group))
+    names = list(dict.fromkeys(alerts[key].get("publisher") or _publisher(alerts[key]["source_name"]) for key in group))
     publisher = names[0] + (f" +{len(names) - 1}" if len(names) > 1 else "")
     if tier != "WIRE":
         return f"{TIER_TAG[tier]} · {publisher}"
@@ -975,6 +996,50 @@ def _event_fields(event: dict | None, alert: dict, generated) -> dict:
             "count": "%d article%s · 1 event" % (articles, "" if articles == 1 else "s")}
 
 
+OPINION_PATHS = ("/opinion/", "/analysis/", "/investingclub/", "/blog/")
+
+
+def _tier_rows(feed: dict, alerts: dict, shown: set[str]) -> list[dict]:
+    """Selection tiers 2 and 3: a labelled background digest and an unverified-claim list.
+
+    Rows are compact sheet units, so pagination moves them whole like cards; everything
+    else stays in the report archive.
+    """
+    from . import events as event_layer
+    generated = model.timestamp(feed["generated_at"])
+    rows: list[dict] = []
+    for event in (feed.get("events") or {}).get("events") or []:
+        if event["lead_story_id"] in shown or event["lead_story_id"] not in alerts:
+            continue
+        if (alerts[event["lead_story_id"]].get("selection") or {}).get("kind") == "MARKET_STUDY":
+            continue  # promotions earn neither a card nor a digest row
+        url = (event["sources"][0]["url"] if event["sources"] else "") or ""
+        opinion = any(tag in url.lower() for tag in OPINION_PATHS)
+        if event["display_state"] == "BACKGROUND" or opinion:
+            kind, label = "digest", ("ANALYSIS / OPINION" if opinion else "OLDER CONTEXT")
+            cap = 4
+        elif event["evidence_status"] == "UNVERIFIED_CLAIM" and event["display_state"] != "SUPPRESSED":
+            kind, label, cap = "unverified", "UNVERIFIED CLAIM", 3
+        else:
+            continue
+        source = event["sources"][0] if event["sources"] else {}
+        publisher = source.get("publisher") or source.get("name") or ""
+        if sum(row["kind"] == kind for row in rows) >= cap:
+            continue
+        if sum(row.get("publisher") == publisher for row in rows) >= 2:
+            continue  # one outlet must not own the digest
+        age = event_layer.age_text(event, generated)
+        rows.append({"kind": kind, "label": label, "social": False, "story_ids": [event["lead_story_id"]],
+                     "briefing_id": ("D-" if kind == "digest" else "U-") + event["event_id"][:10].upper(),
+                     "priority": "BACKGROUND" if kind == "digest" else "UNVERIFIED",
+                     "tickers": [], "inferred_tickers": [], "direction": "UNKNOWN",
+                     "headline": event["headline"], "impact": "", "publisher": publisher,
+                     "source": (publisher + " · " + age) if publisher else age,
+                     "event_id": event["event_id"], "age": age, "chips": [], "count": None})
+        shown.add(event["lead_story_id"])
+    return rows
+
+
 def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list[dict]]:
     alerts = {alert["story_id"]: alert for alert in feed["alerts"]}
     by_lead, by_story = _event_lookups(feed)
@@ -1012,7 +1077,9 @@ def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list
                                "impact": impact, "source": _card_source(alerts, ids),
                                "watch_next": None, "uncertainty": None,
                                **_event_fields(event, alert, generated)})
-    return drafts[:maximum], drafts[maximum:]
+    main, dropped = drafts[:maximum], drafts[maximum:]
+    shown = {key for card in main for key in card["story_ids"]}
+    return main + _tier_rows(feed, alerts, shown), dropped
 
 
 def _web_meta(feed: dict, mix: dict, cards: list[dict], dropped: list[dict]) -> dict:
@@ -1021,18 +1088,16 @@ def _web_meta(feed: dict, mix: dict, cards: list[dict], dropped: list[dict]) -> 
     failed = sum(source["status"] == "FAILED" for source in sources)
     denied = sum(source["status"] == "DENIED_BY_ORIGIN" for source in feed["collection"]["sources"])
     denominator = mix["positive"] + mix["negative"]
-    note = (f"{denominator} of {len(feed['alerts'])} deduplicated stories met the directional evidence bar"
-            if denominator else "No story in this scan met the directional evidence bar")
     footer = ["INFORMATION ONLY — NOT INVESTMENT ADVICE",
               f"Captured {_time(feed['generated_at'], model.SGT)} SGT · {len(sources)} sources read"
               + (f" · {failed} failed" if failed else "")
               + (f" · {denied} blocked by source" if denied else "")]
     if dropped:
         footer.append(f"{len(dropped)} theme{'s' if len(dropped) > 1 else ''} kept in the report only")
-    footer.append("Audit trail: catalyst_brief.md")
+    footer.append("Full archive: catalyst_brief.md")
     return {"is_fixture": feed["is_fixture"], "up": mix["positive"], "down": mix["negative"], "denominator": denominator,
             "summary_line": (feed.get("events") or {}).get("summary_line"),
-            "split_note": note, "notes": _header_notes(feed), "generated_at": model.iso(generated),
+            "notes": _header_notes(feed),
             "stamp": [_time(feed["generated_at"], model.SGT) + " SGT", _time(feed["generated_at"]) + " UTC"],
             "footer": footer}
 
@@ -1047,11 +1112,12 @@ def _render_web_page(feed: dict, output_dir: Path, limits: dict, options: dict) 
              "sheet": payloads[0]["engine"],
              "dropped_themes": [{"briefing_id": card["briefing_id"], "title": card["headline"]} for card in dropped],
              "entries": [{"card_id": card["briefing_id"], "priority": card["priority"], "social": card["social"],
-                          "tickers": card["tickers"], "inferred_tickers": card["inferred_tickers"],
+                          "kind": card.get("kind"), "tickers": card["tickers"],
+                          "inferred_tickers": card["inferred_tickers"],
                           "direction": card["direction"], "source_tag": card["source"], "story_ids": card["story_ids"],
                           "event_id": card.get("event_id"), "age": card.get("age")} for card in cards]}
     for payload in payloads:
-        payload["blocks"] = [{"kind": "card", "role": "web_card", "card_id": cards[index]["briefing_id"],
+        payload["blocks"] = [{"kind": cards[index].get("kind") or "card", "role": "web_card", "card_id": cards[index]["briefing_id"],
                               "section": "social" if cards[index]["social"] else "news",
                               "priority": cards[index]["priority"], "direction": cards[index]["direction"],
                               "tickers": cards[index]["tickers"], "headline": cards[index]["headline"],

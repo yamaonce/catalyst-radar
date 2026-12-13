@@ -45,21 +45,20 @@ body { margin: 0; width: 540px; background: #060D1F; color: #F8FAFC;
 .brand { font-size: 15px; font-weight: 800; letter-spacing: .16em; line-height: 1.2; }
 .rule { width: 46px; height: 4px; border-radius: 2px; background: #38BDF8; margin-top: 8px; }
 .stamp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px; color: #94A3B8; text-align: right; line-height: 1.5; }
+  font-size: 12px; color: #A8B6CE; text-align: right; line-height: 1.5; }
 .fixture { margin-top: 14px; border: 1px solid #F59E0B; border-radius: 8px; padding: 7px 10px;
   color: #FBBF24; font-size: 11px; font-weight: 700; letter-spacing: .1em; }
 .summary { margin-top: 18px; }
 .summary-line { font-size: 16px; font-weight: 800; line-height: 1.3; color: #F8FAFC; }
-.summary-note { margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px; color: #94A3B8; line-height: 1.5; }
 .split { margin-top: 18px; }
 .split-head { display: flex; justify-content: space-between; align-items: baseline;
   font-size: 11px; font-weight: 700; letter-spacing: .12em; }
 .split-track { display: flex; gap: 3px; height: 8px; margin-top: 7px; border-radius: 999px;
   overflow: hidden; background: #0B1730; border: 1px solid #16294F; }
 .split-track i { display: block; height: 100%; }
-.split-note { margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10px; color: #55688A; }
+.masthead.slim { align-items: center; }
+.masthead.slim .brand { font-size: 11px; letter-spacing: .14em; }
+.masthead.slim .stamp { font-size: 10px; }
 .notes { margin-top: 12px; }
 .note { font-size: 11px; font-weight: 700; color: #FBBF24; letter-spacing: .04em; margin-top: 4px; }
 .cards { margin-top: 18px; display: flex; flex-direction: column; gap: 12px; }
@@ -73,20 +72,27 @@ body { margin: 0; width: 540px; background: #060D1F; color: #F8FAFC;
 .src { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px; color: #CBD5E1; letter-spacing: .02em; }
 .hl { margin: 11px 0 0; font-size: 18px; font-weight: 700; line-height: 1.26; color: #F8FAFC; }
-.im { margin: 9px 0 0; font-size: 14px; line-height: 1.45; color: #94A3B8; }
-.lb { display: block; font-size: 10px; font-weight: 800; letter-spacing: .13em; color: #64748B;
+.im { margin: 9px 0 0; font-size: 14px; line-height: 1.45; color: #CBD5E1; }
+.lb { display: block; font-size: 10px; font-weight: 800; letter-spacing: .13em; color: #92A6C6;
   margin-bottom: 3px; }
 .meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 11px;
   padding-top: 10px; border-top: 1px solid #12234A; }
 .age { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
   font-weight: 700; color: #E2E8F0; }
-.chip { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; color: #94A3B8;
+.chip { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; color: #B4C1D8;
   border: 1px solid #1E3A6E; border-radius: 999px; padding: 2px 7px; background: #0B1730; }
 .cnt { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px; color: #64748B; }
+  font-size: 11px; color: #8CA0C0; }
+.rowline { background: #0B1730; border: 1px solid #16294F; border-radius: 10px;
+  padding: 8px 11px 9px; display: flex; flex-direction: column; gap: 3px; }
+.rowline .rl-label { font-size: 9.5px; font-weight: 800; letter-spacing: .12em; color: #8FA6C9; }
+.rowline.unverified .rl-label { color: #FBBF24; }
+.rowline .rl-head { font-size: 13px; font-weight: 600; line-height: 1.35; color: #E6EDF7; }
+.rowline .rl-src { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px; color: #93A7C7; }
 .foot { margin-top: 18px; padding-top: 12px; border-top: 1px solid #12234A;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
-  color: #94A3B8; line-height: 1.6; }
+  color: #A8B6CE; line-height: 1.6; }
 """
 
 
@@ -109,6 +115,10 @@ def _accent(card: dict) -> str:
 
 
 def _card_html(card: dict) -> str:
+    if card.get("kind") in {"digest", "unverified"}:
+        return ('<div class="rowline ' + card["kind"] + '"><span class="rl-label">' + escape(card["label"]) + "</span>"
+                '<span class="rl-head">' + escape(card["headline"]) + "</span>"
+                '<span class="rl-src">' + escape(card["source"]) + "</span></div>")
     accent = _accent(card)
     pills = "".join('<span class="tk">' + escape(ticker) + "</span>" for ticker in card["tickers"])
     badge = ('<span class="badge" style="color:' + accent + ";background:" + accent + "1F;border:1px solid "
@@ -130,11 +140,11 @@ def _card_html(card: dict) -> str:
     return "".join(parts)
 
 
-def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH) -> str:
-    if meta.get("summary_line"):
-        head = ('<section class="summary"><div class="summary-line">' + escape(meta["summary_line"]) + "</div>"
-                + ('<div class="summary-note">' + escape(meta["split_note"]) + "</div>" if meta.get("split_note") else "")
-                + "</section>")
+def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH, slim: bool = False) -> str:
+    if slim:
+        head = ""
+    elif meta.get("summary_line"):
+        head = ('<section class="summary"><div class="summary-line">' + escape(meta["summary_line"]) + "</div></section>")
     else:
         up, down, denominator = meta["up"], meta["down"], meta["denominator"]
         segments = ['<i style="flex:' + str(up) + ';background:#10B981"></i>',
@@ -145,18 +155,22 @@ def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH) -> str
                  + ("".join(segments) if denominator else '<i style="flex:1;background:#16294F"></i>') + "</div>")
         head = ('<section class="split"><div class="split-head">'
                 + '<span style="color:#34D399">' + str(up) + " BULLISH ▲</span>"
-                + '<span style="color:#FB7185">' + str(down) + " BEARISH ▼</span></div>" + track
-                + '<div class="split-note">' + escape(meta["split_note"]) + "</div></section>")
+                + '<span style="color:#FB7185">' + str(down) + " BEARISH ▼</span></div>" + track + "</section>")
     fixture = '<div class="fixture">' + escape(model.FIXTURE_LABEL) + "</div>" if meta.get("is_fixture") else ""
-    notes = "".join('<div class="note">' + escape(note) + "</div>" for note in meta.get("notes", []))
+    notes = "" if slim else "".join('<div class="note">' + escape(note) + "</div>" for note in meta.get("notes", []))
     stamp = "".join("<div>" + escape(line) + "</div>" for line in meta["stamp"])
     foot = "".join("<div>" + escape(line) + "</div>" for line in meta["footer"])
+    if slim:
+        masthead = ('<div class="masthead slim"><div class="brand">MARKET CATALYST RADAR</div>'
+                    '<div class="stamp">' + stamp + "</div></div>")
+    else:
+        masthead = ("<div class=\"masthead\"><div><div class=\"brand\">MARKET CATALYST RADAR</div>"
+                    "<div class=\"rule\"></div></div>" + '<div class="stamp">' + stamp + "</div></div>")
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">'
             "<title>Market Catalyst Radar</title><style>" + CSS + f"body,.sheet{{width:{css_width}px}}</style></head>"
             "<body><div class=\"sheet\">"
-            "<div class=\"masthead\"><div><div class=\"brand\">MARKET CATALYST RADAR</div><div class=\"rule\"></div></div>"
-            '<div class="stamp">' + stamp + "</div></div>" + fixture + head
+            + masthead + fixture + head
             + ('<div class="notes">' + notes + "</div>" if notes else "")
             + '<div class="cards">' + "".join(_card_html(card) for card in cards) + "</div>"
             + '<div class="foot">' + foot + "</div></div></body></html>")
@@ -197,7 +211,7 @@ def _render_page(cards: list[dict], meta: dict, output_dir: Path, index: int, bi
                  css_width: int, scale: int) -> dict | None:
     """Render one page; None means these cards do not fit and the caller must take fewer."""
     image_name, markup_name = _page_names(index)
-    markup = sheet_html(cards, meta, css_width)
+    markup = sheet_html(cards, meta, css_width, slim=index > 0)
     sheet_path = output_dir / markup_name
     sheet_path.write_text(markup, encoding="utf-8")
     target = output_dir / image_name

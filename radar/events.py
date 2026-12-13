@@ -256,6 +256,22 @@ def relationship(members: list[dict]) -> tuple[str, str]:
     return "NONE", "No watchlist company is named here or supported by an established mapping."
 
 
+def _unknown_note(evidence: str, members: list[dict], has_figures: bool) -> str:
+    """Name exactly which evidence is missing, instead of a generic 'nothing corroborates' line."""
+    names = ", ".join(sorted({member.get("publisher") or member["source_name"] for member in members}))
+    if evidence == "UNVERIFIED_CLAIM":
+        note = "Unverified claim carried only by %s; no primary document or second report captured" % names
+    elif evidence == "PRIMARY_SOURCE":
+        note = "The official endpoint establishes the announcement; the claims inside it are not independently verified"
+    elif len(members) > 1:
+        note = "%d article mentions; syndication of one original report is not independent confirmation" % len(members)
+    else:
+        note = "Single outlet (%s); no primary source or corroborating report captured" % names
+    if not has_figures:
+        note += "; no concrete figures in the captured text"
+    return note + "."
+
+
 def build(feed: dict, config: dict, history: dict, now) -> tuple[dict, dict]:
     """Group the feed's stories into events and compare them with the persistent history."""
     options_ = options(config)
@@ -335,13 +351,13 @@ def build(feed: dict, config: dict, history: dict, now) -> tuple[dict, dict]:
             "first_observed_at": model.iso(first_seen), "last_update_at": model.iso(last_update),
             "generated_at": feed["generated_at"], "assessed_at": model.iso(now),
             "age_minutes": age_minutes, "fresh_window_minutes": fresh_window,
-            "sources": [{"name": alert["source_name"], "url": alert["source_url"], "story_id": alert["story_id"],
+            "sources": [{"name": alert["source_name"], "publisher": alert.get("publisher") or alert["source_name"],
+                         "url": alert["source_url"], "story_id": alert["story_id"],
                          "source_type": alert["source_type"], "published_at": alert["published_at"],
                          "provenance": alert["provenance"],
                          "detail_state": model.briefing_copy(alert)["detail_state"]} for alert in members],
             "independent_confirmation": False,
-            "confirmation_note": ("%d article mentions; syndication of one original report is not independent confirmation"
-                                  % len(members)) if len(members) > 1 else "A single capture; nothing else corroborates it here.",
+            "confirmation_note": _unknown_note(evidence, members, bool(snapshot.get("facts"))),
             "limited_access": any(model.briefing_copy(alert)["detail_state"] in {"HEADLINE_ONLY", "SOCIAL_POST"} for alert in members),
             "kept_separate": entry["separations"], "grouping_reference": REFERENCE,
         }

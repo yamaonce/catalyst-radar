@@ -487,7 +487,7 @@ SGT = timezone(timedelta(hours=8))
 def _notice_text(reason, moment):
     return ("CATALYST RADAR — NOT PUBLISHED\n"
             f"No briefing reached this chat for {moment:%Y-%m-%d %H:%M} SGT.\n"
-            f"Stage failure: {reason}\n"
+            f"Reason: {reason}\n"
             "Nothing was sent, so any briefing above this line is older than today.")
 
 

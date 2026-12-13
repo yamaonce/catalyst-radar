@@ -71,6 +71,21 @@ class CollectionTests(unittest.TestCase):
         self.assertNotIn('failure_notice', manifest)
         notice.assert_not_called()
 
+    def test_notify_command_maps_the_delivery_state_to_the_exit_code(self):
+        for status, expected_code, reason_code in (('SENT', 0, 'WATCHDOG_NO_RUN_TODAY'),
+                                                   ('SKIPPED_COOLDOWN', 0, 'WATCHDOG_NO_RUN_TODAY'),
+                                                   ('NOT_ENABLED', 3, 'WATCHDOG_RUN_NOT_DELIVERED'),
+                                                   ('NOT_SENT', 3, 'lower case reason')):
+            output = io.StringIO()
+            with patch('radar.telegram.notify_failure', return_value={'status': status, 'pages': [], 'reason': 'TEST_FIXTURE_REASON'}) as send:
+                with redirect_stdout(output):
+                    code = main(['--root', str(self.root), 'notify', '--reason', reason_code])
+            self.assertEqual((code, json.loads(output.getvalue())['status']), (expected_code, status), status)
+            if status != 'NOT_SENT':
+                self.assertEqual(send.call_args.args[2], reason_code)
+        self.assertFalse((self.root / 'reports').exists())
+        self.assertFalse((self.root / 'data').exists())
+
     def feed(self):
         feed = collect(self.root, self.config, fetcher=lambda source: RSS, now=NOW)
         feed['is_fixture'], feed['fixture_label'] = True, FIXTURE_LABEL

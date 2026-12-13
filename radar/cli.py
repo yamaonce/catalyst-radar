@@ -160,9 +160,25 @@ def main(argv=None) -> int:
     loop.add_argument("--runs", type=int, default=48)
     loop.add_argument("--send", action="store_true")
     loop.add_argument("--include-report", action="store_true")
+    notify = commands.add_parser("notify", help="One fixed-wording status alert for an owner-side check; never market content")
+    notify.add_argument("--reason", required=True, help="Uppercase reason code such as WATCHDOG_NO_RUN_TODAY")
+    watchdog = commands.add_parser("watchdog", help="Decide from a cloud-run evidence summary whether today's briefing arrived")
+    watchdog.add_argument("--evidence", type=Path, required=True, help="JSON written by the owner-side automation turn; never fetched from the network")
+    watchdog.add_argument("--no-alert", action="store_true", help="Archive and report without touching the messaging channel")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
+        if args.command == "notify":
+            from .telegram import notify_failure
+            result = notify_failure(root / "state", load_env(root / ".env", dict(os.environ)), args.reason)
+            print(json.dumps({"command": "notify", **result}, indent=2))
+            return 0 if result["status"] in {"SENT", "SKIPPED_COOLDOWN"} else 3
+        if args.command == "watchdog":
+            from .watchdog import record
+            path = args.evidence if args.evidence.is_absolute() else root / args.evidence
+            result = record(root, read_json(path), datetime.now(timezone.utc), notify=not args.no_alert)
+            print(json.dumps(result, indent=2))
+            return 0 if result["verdict"] == "DELIVERED" else 3
         if args.command in {"run", "render"}:
             path = getattr(args, "feed", None)
             if path and not path.is_absolute():

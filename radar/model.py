@@ -9,7 +9,11 @@ from urllib.parse import urlsplit
 
 IMPACTS = {"POSITIVE", "NEGATIVE", "MIXED", "NEUTRAL", "UNKNOWN"}
 COLLECTION_STATES = {"OK", "PARTIAL", "FAILED", "UNKNOWN"}
-SOURCE_STATES = {"OK", "FAILED", "DISABLED", "UNKNOWN"}
+SOURCE_STATES = {"OK", "FAILED", "DISABLED", "DENIED_BY_ORIGIN", "UNKNOWN"}
+# Neither of these is evidence that the scan broke: one is owner configuration, the other is the
+# publisher's own edge policy answering this network. Both stay out of the collection-state
+# denominator so a known block cannot masquerade as a failure, and neither counts as coverage.
+NON_FAILING_SOURCE_STATES = {"DISABLED", "DENIED_BY_ORIGIN"}
 PROVENANCE = {"PRIMARY_SOURCE", "NEWS_REPORT", "SOCIAL_RUMOUR", "UNVERIFIED"}
 CREDIBILITY_TIERS = {"WIRE", "AGGREGATOR", "RUMOR"}
 FIXTURE_LABEL = "TEST FIXTURE — NOT MARKET DATA"
@@ -193,7 +197,7 @@ def validate_feed(feed: dict) -> dict:
                 timestamp(source[field])
         count = source.get("records_scanned")
         _require(count is None or (type(count) is int and count >= 0), "INVALID_SOURCE_COUNT")
-    active = [s for s in sources if s["status"] != "DISABLED"]
+    active = [s for s in sources if s["status"] not in NON_FAILING_SOURCE_STATES]
     ok = sum(s["status"] == "OK" for s in active)
     expected = "UNKNOWN" if not active else ("OK" if ok == len(active) else "PARTIAL" if ok else "FAILED")
     _require(collection["status"] == expected, "COLLECTION_STATE_MISMATCH")

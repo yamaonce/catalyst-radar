@@ -277,11 +277,13 @@ def _new_page(layout, feed, mix, displayed, omitted, first):
     if first:
         line(f"Window UTC  {_time(coverage['start'])} — {_time(coverage['end'])}", "coverage")
     state = feed["collection"]["status"]
-    active = [s for s in feed["collection"]["sources"] if s["status"] != "DISABLED"]
-    disabled = len(feed["collection"]["sources"]) - len(active)
+    active = [s for s in feed["collection"]["sources"] if s["status"] not in model.NON_FAILING_SOURCE_STATES]
+    denied = sum(s["status"] == "DENIED_BY_ORIGIN" for s in feed["collection"]["sources"])
+    disabled = len(feed["collection"]["sources"]) - len(active) - denied
     successful = sum(s["status"] == "OK" for s in active)
     sample = "Bounded sample" if coverage["completeness"] == "BOUNDED_SAMPLE" else "Coverage unknown"
-    source_status = f"Sources {successful}/{len(active)} OK" + (f" · {disabled} disabled" if disabled else "")
+    source_status = (f"Sources {successful}/{len(active)} OK" + (f" · {disabled} disabled" if disabled else "")
+                     + (f" · {denied} blocked" if denied else ""))
     line(f"{COLLECTION_LABELS[state]} · {source_status}", "collection", color="accent" if state == "OK" else "social")
     if first:
         line(f"{sample} · Scanned {_count(feed['counts']['raw_records_scanned'])} · Unique {len(feed['alerts'])} · Shown {displayed}", "counts")
@@ -710,18 +712,24 @@ def _empty_message(feed, key, total):
     relevant_types = {"SOCIAL"} if key == "social" else {"NEWS", "PRIMARY"}
     relevant = [source for source in sources if source.get("source_type") in relevant_types]
     kind = "Social" if key == "social" else "Non-social"
+    denied = [source["name"] for source in relevant if source["status"] == "DENIED_BY_ORIGIN"]
+    denied_note = (" " + ", ".join(denied) + " denied this network at its own edge policy, so that coverage is absent here."
+                   if denied else "")
     if status in {"OK", "PARTIAL"} and any(source.get("source_type") for source in sources):
         if not relevant:
             return f"{kind} source coverage is unknown. No absence claim is possible."
-        available = [source for source in relevant if source["status"] != "DISABLED"]
+        available = [source for source in relevant if source["status"] not in model.NON_FAILING_SOURCE_STATES]
         if not available:
+            if denied:
+                return ("Unavailable: " + ", ".join(denied) + " refused this network at their own edge policy. "
+                        "No absence claim is possible.")
             return f"Unavailable: {kind.lower()} sources are disabled. No absence claim is possible."
         if not any(source["status"] == "OK" for source in available):
             return f"Unavailable: {kind.lower()} source captures failed or are unknown."
     if status == "OK":
-        return "No matching stories in this successful sampled scan."
+        return "No matching stories in this successful sampled scan." + denied_note
     if status == "PARTIAL":
-        return "No captured matches. Some sources unavailable; coverage is partial."
+        return "No captured matches. Some sources unavailable; coverage is partial." + denied_note
     if status == "FAILED":
         return "Unavailable: collection failed. An empty section is not evidence of no news."
     return "Coverage unknown. No reliable absence claim is possible."
@@ -961,14 +969,16 @@ def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list
 
 def _web_meta(feed: dict, mix: dict, cards: list[dict], dropped: list[dict]) -> dict:
     generated = model.timestamp(feed["generated_at"])
-    sources = [source for source in feed["collection"]["sources"] if source["status"] != "DISABLED"]
+    sources = [source for source in feed["collection"]["sources"] if source["status"] not in model.NON_FAILING_SOURCE_STATES]
     failed = sum(source["status"] == "FAILED" for source in sources)
+    denied = sum(source["status"] == "DENIED_BY_ORIGIN" for source in feed["collection"]["sources"])
     denominator = mix["positive"] + mix["negative"]
     note = (f"{denominator} of {len(feed['alerts'])} deduplicated stories met the directional evidence bar"
             if denominator else "No story in this scan met the directional evidence bar")
     footer = ["INFORMATION ONLY — NOT INVESTMENT ADVICE",
               f"Captured {_time(feed['generated_at'], model.SGT)} SGT · {len(sources)} sources read"
-              + (f" · {failed} failed" if failed else "")]
+              + (f" · {failed} failed" if failed else "")
+              + (f" · {denied} blocked by source" if denied else "")]
     if dropped:
         footer.append(f"{len(dropped)} theme{'s' if len(dropped) > 1 else ''} kept in the report only")
     footer.append("Audit trail: catalyst_brief.md")

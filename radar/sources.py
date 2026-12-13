@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .model import assess_freshness, digest, iso, safe_url, select_alerts, timestamp, validate_feed
+from .model import NON_FAILING_SOURCE_STATES, assess_freshness, digest, iso, safe_url, select_alerts, timestamp, validate_feed
 from .net import tls_context
 from .storage import atomic_write, read_json, write_json
 
@@ -80,6 +80,25 @@ class SourceError(ValueError):
     pass
 
 
+class OriginDenied(SourceError):
+    """The publisher's own edge policy answered "deny" to this network.
+
+    Recorded as a coverage boundary rather than a scan failure, and only when the response
+    labels itself as a mitigation: no retry, no alternate header, no proxy and no alternate
+    route is ever attempted here.
+    """
+
+    def __init__(self, code: int, marker: str):
+        super().__init__("HTTP_%d_ORIGIN_DENIAL" % code)
+        self.code = code
+        self.marker = marker
+
+
+# Only an origin that names its own block qualifies. A bare 403 stays an ordinary failure,
+# because an unlabelled refusal is not evidence about network reputation.
+DENIAL_MARKER = "x-vercel-mitigated"
+
+
 class AllowedRedirect(urllib.request.HTTPRedirectHandler):
     def __init__(self, host: str):
         self.host = host
@@ -96,8 +115,14 @@ def fetch(source: Source) -> bytes:
         raise SourceError("UNREGISTERED_SOURCE")
     opener = urllib.request.build_opener(AllowedRedirect(urlsplit(source.url).hostname), urllib.request.HTTPSHandler(context=tls_context()))
     request = urllib.request.Request(source.url, headers={"User-Agent": "CatalystRadar/1.0 (information-only public-feed reader)", "Accept": "application/rss+xml, application/atom+xml, text/html, application/xml;q=0.9"})
-    with opener.open(request, timeout=15) as response:
-        payload = response.read(MAX_BYTES + 1)
+    try:
+        with opener.open(request, timeout=15) as response:
+            payload = response.read(MAX_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        marker = error.headers.get(DENIAL_MARKER) if error.headers else None
+        if error.code in (403, 429) and marker:
+            raise OriginDenied(error.code, marker)
+        raise
     if len(payload) > MAX_BYTES:
         raise SourceError("SOURCE_RESPONSE_TOO_LARGE")
     return payload
@@ -539,6 +564,10 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
             status["oldest_publication"] = min((r["published_at"] for r in records if r.get("published_at")), default=None)
             status["newest_publication"] = max((r["published_at"] for r in records if r.get("published_at")), default=None)
             alerts.extend(source_alerts)
+        except OriginDenied as error:
+            status.update(status="DENIED_BY_ORIGIN", reason=str(error),
+                          denial_detail="The publisher's edge policy returned HTTP %d naming %s for this network; "
+                                        "one attempt, no retry, no header or route substitution." % (error.code, error.marker))
         except (OSError, ValueError, ET.ParseError) as error:
             status["reason"] = error_code(error)
         statuses.append(status)
@@ -551,7 +580,7 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
                              "reason": config.get("disabled_source_reasons", {}).get(key, "Disabled in owner configuration."),
                              "records_scanned": None, "last_success_at": last.get("last_success_at"),
                              "attempted_at": last.get("attempted_at")})
-    active = [s for s in statuses if s["status"] != "DISABLED"]
+    active = [s for s in statuses if s["status"] not in NON_FAILING_SOURCE_STATES]
     ok = sum(s["status"] == "OK" for s in active)
     state = "UNKNOWN" if not active else ("OK" if ok == len(active) else "PARTIAL" if ok else "FAILED")
     unique = deduplicate(alerts)

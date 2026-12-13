@@ -1,7 +1,9 @@
 import copy
 import io
 import json
+import urllib.error
 from contextlib import redirect_stdout
+from email.message import Message
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -10,7 +12,7 @@ from unittest.mock import patch
 
 from radar.cli import load_config, main, run_pipeline
 from radar.model import FIXTURE_LABEL, FeedError, assess_freshness, briefing_copy, content_id, iso, select_alerts, story_mix, timestamp, validate_feed
-from radar.sources import SOURCES, SourceError, briefing_metadata, classify, collect, deduplicate, match_symbols, normalize, parse_date, parse_rss, parse_telegram
+from radar.sources import SOURCES, OriginDenied, SourceError, briefing_metadata, classify, collect, deduplicate, fetch, match_symbols, normalize, parse_date, parse_rss, parse_telegram
 from radar.storage import ROOT, atomic_write, load_env, read_json, write_json
 
 NOW = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
@@ -309,6 +311,48 @@ class CollectionTests(unittest.TestCase):
         self.assertIsNone(feed['counts']['raw_records_scanned'])
         self.assertEqual(feed['counts']['known_records_scanned'], 1)
         validate_feed(feed)
+
+    def test_an_origin_denial_is_a_coverage_boundary_not_a_scan_failure(self):
+        self.config['source_ids'] = ['fed', 'coindesk']
+        def denied_by_origin(source):
+            if source.id == 'coindesk':
+                raise OriginDenied(403, 'deny')
+            return RSS
+        feed = collect(self.root, self.config, fetcher=denied_by_origin, now=NOW)
+        desk = [s for s in feed['collection']['sources'] if s['id'] == 'coindesk'][0]
+        # The scan is honest about what it got: the enabled sources that answered are complete,
+        # and a publisher that names its own block is neither a failure nor counted as coverage.
+        self.assertEqual(feed['collection']['status'], 'OK')
+        self.assertEqual((desk['status'], desk['reason']), ('DENIED_BY_ORIGIN', 'HTTP_403_ORIGIN_DENIAL'))
+        self.assertIn('no retry, no header or route substitution', desk['denial_detail'])
+        self.assertIsNone(desk['records_scanned'])
+        self.assertEqual(feed['counts']['known_records_scanned'], 1)
+        validate_feed(feed)
+
+    def test_an_unlabelled_refusal_still_counts_as_a_failed_source(self):
+        self.config['source_ids'] = ['fed', 'coindesk']
+        def bare_forbidden(source):
+            if source.id == 'coindesk':
+                raise urllib.error.HTTPError(source.url, 403, 'Forbidden', Message(), None)
+            return RSS
+        feed = collect(self.root, self.config, fetcher=bare_forbidden, now=NOW)
+        desk = [s for s in feed['collection']['sources'] if s['id'] == 'coindesk'][0]
+        self.assertEqual(feed['collection']['status'], 'PARTIAL')
+        self.assertEqual((desk['status'], desk['reason']), ('FAILED', 'HTTP_403'))
+
+    def test_fetch_relabels_only_an_origin_that_names_its_own_block(self):
+        def http_error(marker):
+            headers = Message()
+            if marker:
+                headers['x-vercel-mitigated'] = marker
+            return urllib.error.HTTPError(SOURCES['coindesk'].url, 403, 'Forbidden', headers, None)
+        with patch('urllib.request.OpenerDirector.open', side_effect=http_error('deny')):
+            with self.assertRaises(OriginDenied) as labelled:
+                fetch(SOURCES['coindesk'])
+        self.assertEqual((labelled.exception.code, labelled.exception.marker), (403, 'deny'))
+        with patch('urllib.request.OpenerDirector.open', side_effect=http_error(None)):
+            with self.assertRaises(urllib.error.HTTPError):
+                fetch(SOURCES['coindesk'])
 
     def test_observation_stable_across_scans(self):
         first = self.feed()

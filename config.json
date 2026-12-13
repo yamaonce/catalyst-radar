@@ -2,12 +2,11 @@
   "schema_version": 1,
   "mode": "INFORMATION_ONLY",
   "watchlist": ["NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "AMD", "GOOGL", "SPY", "QQQ", "BTC", "ETH", "AVGO", "TSM", "COIN"],
-  "source_ids": ["fed", "bls_jobs", "boe", "fdic", "yahoo_finance", "cnbc", "bbc_business", "guardian_business", "cointelegraph", "decrypt", "telegram_financialjuice", "telegram_watcherguru"],
+  "source_ids": ["fed", "bls_jobs", "boe", "fdic", "yahoo_finance", "cnbc", "bbc_business", "guardian_business", "coindesk", "cointelegraph", "decrypt", "telegram_financialjuice", "telegram_watcherguru"],
   "disabled_source_reasons": {
     "bea": "Disabled after 2026-12-07 live check: HTTP 406; no access bypass attempted.",
     "telegram_walter": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown.",
-    "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown.",
-    "coindesk": "Disabled 2026-12-13: HTTP 403 on every cloud sandbox run (measured 2026-12-12 and the 2026-12-13 09:00 SGT scheduled run) while the same feed succeeds from the owner's local network (last local capture 2026-12-10). Left off so the daily cloud scan reports the coverage it actually gets instead of a permanent failed source; re-enable for local-only runs."
+    "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown."
   },
   "lookback_hours": 48,
   "max_feed_age_minutes": 90,

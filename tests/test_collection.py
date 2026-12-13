@@ -36,9 +36,11 @@ class CollectionTests(unittest.TestCase):
         if schedule['enabled'] and schedule.get('deployment_id'):
             self.assertIn('ACTIVE', schedule['hosting'].upper())
         self.assertEqual(schedule['execution'], 'cloud')
-        self.assertEqual(schedule['cron'], '0 9 * * *')
+        self.assertEqual(schedule['cron'], '0 9,18 * * *')
         self.assertEqual(schedule['timezone'], 'Asia/Singapore')
-        self.assertEqual(result['planned_source_fetches_per_day'], 1)
+        # setUp narrows the temp config to one source, so the count is exactly the daily slot count.
+        self.assertEqual(schedule['max_runs_per_day'], len(schedule['cron'].split()[1].split(',')))
+        self.assertEqual(result['planned_source_fetches_per_day'], schedule['max_runs_per_day'])
         self.assertNotIn('command', result)
         self.assertFalse((self.root / 'state').exists())
         self.assertFalse((self.root / 'reports').exists())

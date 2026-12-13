@@ -17,11 +17,11 @@
   "schedule": {
     "enabled": true,
     "execution": "cloud",
-    "cron": "0 9 * * *",
+    "cron": "0 9,18 * * *",
     "timezone": "Asia/Singapore",
-    "max_runs_per_day": 1,
-    "model_usage": "Qoder credits approved for one analysed briefing daily and one setup test; usage-dependent cost",
-    "hosting": "Cloud deployment dep_00y62k9v6kj5s6154i2i is ACTIVE on 0 9 * * * Asia/Singapore. Code arrives by public git clone of yamaonce/catalyst-radar at run start; TELEGRAM_* arrive as deployment environment_variables. First verified cloud delivery: run 20261212T180217Z-86a8c36bc498, Pillow fallback, 3 pages, Telegram message_ids 411-413.",
+    "max_runs_per_day": 2,
+    "model_usage": "Qoder credits approved for the analysed briefings on both daily slots and one setup test; usage-dependent cost",
+    "hosting": "Cloud deployment dep_00y62k9v6kj5s6154i2i is ACTIVE on 0 9,18 * * * Asia/Singapore (second slot added 2026-12-13 by the owner's explicit choice of two briefings over a silent day). Code arrives by public git clone of yamaonce/catalyst-radar at run start; TELEGRAM_* arrive as deployment environment_variables. First verified cloud delivery: run 20261212T180217Z-86a8c36bc498, Pillow fallback, 3 pages, Telegram message_ids 411-413.",
     "deployment_id": "dep_00y62k9v6kj5s6154i2i"
   }
 }

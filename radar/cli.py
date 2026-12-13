@@ -165,6 +165,7 @@ def main(argv=None) -> int:
     watchdog = commands.add_parser("watchdog", help="Decide from a cloud-run evidence summary whether today's briefing arrived")
     watchdog.add_argument("--evidence", type=Path, required=True, help="JSON written by the owner-side automation turn; never fetched from the network")
     watchdog.add_argument("--no-alert", action="store_true", help="Archive and report without touching the messaging channel")
+    watchdog.add_argument("--day-end", action="store_true", help="This is the day's final check, so alert on a distinct reason code")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
@@ -176,7 +177,7 @@ def main(argv=None) -> int:
         if args.command == "watchdog":
             from .watchdog import record
             path = args.evidence if args.evidence.is_absolute() else root / args.evidence
-            result = record(root, read_json(path), datetime.now(timezone.utc), notify=not args.no_alert)
+            result = record(root, read_json(path), datetime.now(timezone.utc), notify=not args.no_alert, day_end=args.day_end)
             print(json.dumps(result, indent=2))
             return 0 if result["verdict"] == "DELIVERED" else 3
         if args.command in {"run", "render"}:

@@ -23,6 +23,9 @@ ALERT_REASONS = {
     "RUN_NOT_DELIVERED": "WATCHDOG_RUN_NOT_DELIVERED",
     "EVIDENCE_STALE": "WATCHDOG_STALE_EVIDENCE",
 }
+# The day's last check needs its own cooldown key: the morning alert must not suppress it
+# twelve hours later, because "the 09:00 slot missed" and "nothing arrived all day" differ.
+DAY_END_REASON = "WATCHDOG_DAY_NOT_DELIVERED"
 DATE_FIELD = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
@@ -50,26 +53,31 @@ def assess(evidence: dict, now: datetime) -> dict:
     return {"verdict": "DELIVERED" if delivered else "RUN_NOT_DELIVERED", "detail": detail}
 
 
-def record(root: Path, evidence: dict, now: datetime, *, notify: bool = True) -> dict:
+def record(root: Path, evidence: dict, now: datetime, *, notify: bool = True, day_end: bool = False) -> dict:
     root = Path(root).resolve()
     verdict = assess(evidence, now)
     day = evidence["date_sgt"]
+    slot = "day-end" if day_end else "intraday"
     directory = root / "reports" / "cloud_runs" / day
-    result = {"verdict": verdict["verdict"], "detail": verdict["detail"], "date_sgt": day,
+    result = {"verdict": verdict["verdict"], "detail": verdict["detail"], "date_sgt": day, "slot": slot,
               "checked_at": now.astimezone(SGT).isoformat(timespec="seconds"), "alert": None}
     brief = evidence.get("brief")
     stored = dict(evidence)
     stored["watchdog"] = dict(result)
-    storage.write_json(directory / "watchdog.json", stored)
-    result["archive_path"] = str(directory / "watchdog.json")
+    archive = directory / ("watchdog-" + slot + ".json")
+    storage.write_json(archive, stored)
+    result["archive_path"] = str(archive)
     if isinstance(brief, str) and brief.strip():
-        text = ("# Cloud briefing echo — " + day + "\n\n"
+        text = ("# Cloud briefing echo — " + day + " (" + slot + " check)\n\n"
                 "Captured from cloud session events by the local watchdog. This is an untrusted\n"
                 "echo of what the published cards said, kept because the cloud container keeps\n"
                 "nothing. The Telegram messages remain the published artifact.\n\n" + brief.strip() + "\n")
-        storage.atomic_write(directory / "brief.md", text)
-        result["brief_path"] = str(directory / "brief.md")
-    reason = ALERT_REASONS.get(verdict["verdict"])
+        echo = directory / ("brief-" + slot + ".md")
+        storage.atomic_write(echo, text)
+        result["brief_path"] = str(echo)
+    verdict_name = verdict["verdict"]
+    reason = DAY_END_REASON if day_end and verdict_name in ALERT_REASONS else ALERT_REASONS.get(verdict_name)
+    result["alert_reason"] = reason
     if reason and notify:
         from .telegram import notify_failure
         result["alert"] = notify_failure(root / "state", storage.load_env(root / ".env", dict(os.environ)), reason)

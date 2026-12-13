@@ -33,13 +33,32 @@ class CardAssemblyTests(unittest.TestCase):
         self.assertEqual(tickers, ["$MACRO", "$NVDA", "$TSM"])
         self.assertEqual(inferred, [])
 
-    def test_pills_report_inferred_tickers_separately(self):
-        entry = alert("inferred", "Telegram @WatcherGuru", "SOCIAL", "AGGREGATOR", ["AMD"], "UNKNOWN", None,
-                      headline_symbols=[], )
-        entry["selection"]["ticker_basis"] = {"inferred": ["AMD"], "topics": {"china_tech_friction": "US chip bills"}}
-        tickers, inferred = render._card_pills({**ALERTS, "inferred": entry}, ["inferred"])
-        self.assertEqual(tickers, ["$AMD"])
-        self.assertEqual(inferred, ["AMD"])
+    def test_topic_derived_symbols_never_become_ticker_pills(self):
+        entry = alert("exposure", "CNBC / top news", "NEWS", "WIRE", ["AMD"], "UNKNOWN", None, headline_symbols=[])
+        entry["topics"] = {"TRADE": "US chip export controls"}
+        entry["topic_exposure"] = {"china_tech_friction": {
+            "symbols": ["AMD"], "evidence": "US chip export controls",
+            "explanation": "Possible indirect exposure only; the capture does not name AMD.",
+            "reference": "topic-exposure-v1"}}
+        tickers, indirect = render._card_pills({**ALERTS, "exposure": entry}, ["exposure"])
+        self.assertEqual(tickers, ["TRADE"])
+        self.assertEqual(indirect, ["AMD"])
+
+    def test_body_only_mentions_stay_out_of_the_pills(self):
+        entry = alert("bodyonly", "CNBC / top news", "NEWS", "WIRE", ["NVDA", "AMD"], "UNKNOWN", None,
+                      headline_symbols=["NVDA"])
+        tickers, indirect = render._card_pills({**ALERTS, "bodyonly": entry}, ["bodyonly"])
+        self.assertEqual(tickers, ["$NVDA"])
+        self.assertEqual(indirect, ["AMD"])
+
+    def test_a_company_own_feed_tags_that_company(self):
+        entry = alert("ownfeed", "NVIDIA newsroom (company-published)", "PRIMARY", "WIRE", [], "UNKNOWN", None,
+                      headline_symbols=[])
+        entry["selection"]["publisher_entity"] = {"symbol": "NVDA", "basis": "Published by the company itself.",
+                                                  "reference": "publisher-entity-mapping-v1"}
+        tickers, indirect = render._card_pills({**ALERTS, "ownfeed": entry}, ["ownfeed"])
+        self.assertEqual(tickers, ["$NVDA"])
+        self.assertEqual(indirect, [])
 
     def test_wire_source_tag_counts_the_other_wires(self):
         self.assertEqual(render._card_source(ALERTS, ["wire", "older", "comment"]), "CNBC +2 · 07 Dec 21:00 SGT")
@@ -172,6 +191,41 @@ class EngineSelectionTests(unittest.TestCase):
             self.assertEqual("--no-sandbox" in calls[-1], expected)
             self.assertEqual("--disable-dev-shm-usage" in calls[-1], expected)
         self.assertEqual(calls[1][:2], [str(binary), "--headless=new"])
+
+    def tall_card(self, index, words=120):
+        return {"direction": "UNKNOWN", "tickers": ["$NVDA"], "headline": "Fixture headline %d" % index,
+                "impact": "Fixture impact line %d" % index, "source": "FIXTURE · 10 Dec 21:00 SGT",
+                "badge": None, "accent": None, "age": "Published 5m ago", "chips": ["EVIDENCE · MEDIA REPORT"],
+                "count": "1 article · 1 event", "event_id": "fixture%03d" % index,
+                "happened": "%s fixture sentence about event %d." % (LABEL, index) * words,
+                "unknown": "Nothing here is market data."}
+
+    def meta_block(self):
+        return {"is_fixture": True, "up": 0, "down": 0, "denominator": 0, "split_note": "",
+                "summary_line": "3 new events", "notes": [], "generated_at": "2026-12-07T14:00:00+00:00",
+                "stamp": ["10 Dec 2026 22:00 SGT"], "footer": ["INFORMATION ONLY"]}
+
+    @unittest.skipIf(web.browser_path() is None, "no local headless browser binary")
+    def test_cards_are_never_split_across_a_page_boundary(self):
+        cards = [self.tall_card(index) for index in range(5)]
+        pages = web.render_pages(cards, self.meta_block(), self.directory)
+        covered = [index for page in pages for index in page["card_index"]]
+        self.assertEqual(covered, list(range(5)))
+        for page in pages:
+            self.assertTrue(model.PAGE_MIN_HEIGHT <= page["height"] <= model.PAGE_MAX_HEIGHT, page["height"])
+            self.assertFalse(page["engine"]["clipping_detected"])
+        self.assertEqual([Path(page["path"]).name for page in pages],
+                         [web._page_names(index)[0] for index in range(len(pages))])
+
+    @unittest.skipIf(web.browser_path() is None, "no local headless browser binary")
+    def test_an_over_tall_card_is_condensed_rather_than_clipped(self):
+        pages = web.render_pages([self.tall_card(0, words=400)], self.meta_block(), self.directory)
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0]["card_index"], [0])
+        self.assertTrue(model.PAGE_MIN_HEIGHT <= pages[0]["height"] <= model.PAGE_MAX_HEIGHT)
+        markup = Path(pages[0]["engine"]["markup"]).read_text(encoding="utf-8")
+        self.assertIn("Condensed to fit one page", markup)
+        self.assertNotIn("STILL UNKNOWN", markup)
 
     @unittest.skipIf(web.browser_path() is None, "no local headless browser binary")
     def test_real_browser_produces_one_retina_page_within_bounds(self):

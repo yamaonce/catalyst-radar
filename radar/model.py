@@ -119,7 +119,17 @@ def select_alerts(feed: dict, limits: dict | None = None) -> dict:
                 for key in ("positive", "negative", "other", "social")}
     effective = {"positive": 4, "negative": 4, "other": 4, "social": 3}
     if limits is not None:
-        effective.update(limits)
+        effective.update({key: value for key, value in limits.items() if key in effective})
+    if "events" in feed:
+        # One event per card: the lead article represents the event and the rest stay in the report.
+        from .events import display_events
+        alerts_by_id = {alert["story_id"]: alert for alert in feed["alerts"]}
+        selected = {key: [] for key in effective}
+        for event in display_events(feed, limits):
+            bucket = selected.get(event["section"])
+            if bucket is not None and len(bucket) < effective[event["section"]]:
+                bucket.append(alerts_by_id[event["lead_story_id"]])
+        return selected
     selected = {}
     for key, limit in effective.items():
         candidates = ranked([a for a in feed["alerts"] if section(a) == key and briefing_copy(a)["exclusion_reason"] is None])
@@ -170,6 +180,79 @@ def assess_freshness(feed: dict, as_of: datetime, max_age_minutes: int | None) -
 def _require(condition: bool, reason: str):
     if not condition:
         raise FeedError(reason)
+
+
+def validate_events(block: dict, feed: dict) -> dict:
+    """Events are a grouping over the same captured stories; they may not add claims."""
+    _require(isinstance(block, dict) and block.get("schema_version") == 1, "INVALID_EVENT_BLOCK")
+    _require(isinstance(block.get("reference"), str) and bool(block["reference"]), "EVENT_REFERENCE_REQUIRED")
+    timestamp(block.get("assessed_at"))
+    options = block.get("options")
+    _require(isinstance(options, dict) and type(options.get("max_cards")) is int and options["max_cards"] >= 1, "INVALID_EVENT_OPTIONS")
+    _require(isinstance(options.get("windows_minutes"), dict) and options["windows_minutes"]
+             and all(type(value) is int and value >= 1 for value in options["windows_minutes"].values()), "INVALID_EVENT_WINDOWS")
+    alerts = {alert["story_id"]: alert for alert in feed["alerts"]}
+    events = block.get("events")
+    _require(isinstance(events, list), "EVENTS_REQUIRED")
+    counts = block.get("counts")
+    _require(isinstance(counts, dict), "EVENT_COUNTS_REQUIRED")
+    for key in ("events", "article_mentions", "visible_events", "new_events", "meaningful_updates",
+                "publisher_edits", "unchanged", "background", "suppressed", "unverified_claims", "direct_watchlist"):
+        _require(type(counts.get(key)) is int and counts[key] >= 0, "INVALID_EVENT_COUNT_" + key.upper())
+    _require(counts["events"] == len(events), "EVENT_COUNT_MISMATCH")
+    _require(counts["article_mentions"] == len(feed["alerts"]), "EVENT_MENTION_COUNT_MISMATCH")
+    _require(isinstance(block.get("summary_line"), str) and bool(block["summary_line"].strip()), "EVENT_SUMMARY_REQUIRED")
+    seen, claimed = set(), set()
+    for event in events:
+        _require(isinstance(event, dict), "INVALID_EVENT")
+        _require(isinstance(event.get("event_id"), str) and bool(event["event_id"]) and event["event_id"] not in seen, "DUPLICATE_EVENT_ID")
+        seen.add(event["event_id"])
+        _require(event.get("evidence_status") in {"PRIMARY_SOURCE", "MEDIA_REPORT", "UNVERIFIED_CLAIM"}, "INVALID_EVENT_EVIDENCE")
+        _require(event.get("update_status") in {"NEW_EVENT", "MEANINGFUL_UPDATE", "PUBLISHER_EDIT", "UNCHANGED", "BACKGROUND"}, "INVALID_EVENT_UPDATE_STATUS")
+        _require(event.get("display_state") in {"NEW_EVENT", "MEANINGFUL_UPDATE", "BACKGROUND", "SUPPRESSED"}, "INVALID_EVENT_DISPLAY_STATE")
+        _require(event.get("relationship") in {"DIRECT", "INDIRECT", "MACRO", "NONE"}, "INVALID_EVENT_RELATIONSHIP")
+        _require(event.get("potential_impact") in IMPACTS, "INVALID_EVENT_IMPACT")
+        _require(event.get("section") in {"positive", "negative", "other", "social"}, "INVALID_EVENT_SECTION")
+        for field in ("headline", "summary", "evidence_basis", "relationship_basis", "selection_reason",
+                      "confirmation_note", "grouping_reference", "article_mentions_note"):
+            _require(isinstance(event.get(field), str) and bool(event[field].strip()), "EVENT_TEXT_REQUIRED_" + field.upper())
+        story_ids = event.get("story_ids")
+        _require(isinstance(story_ids, list) and bool(story_ids) and all(key in alerts for key in story_ids), "EVENT_STORY_UNKNOWN")
+        _require(event.get("lead_story_id") in story_ids, "EVENT_LEAD_NOT_A_MEMBER")
+        _require(type(event.get("article_count")) is int and event["article_count"] == len(set(story_ids)), "EVENT_ARTICLE_COUNT_MISMATCH")
+        _require(not claimed & set(story_ids), "EVENT_STORY_CLAIMED_TWICE")
+        claimed.update(story_ids)
+        lead = alerts[event["lead_story_id"]]
+        _require(event["headline"] == lead["headline"] and event["summary"] == lead["summary"], "EVENT_TEXT_NOT_CAPTURED")
+        _require(event["potential_impact"] == lead["potential_impact"], "EVENT_IMPACT_NOT_CAPTURED")
+        _require(event["section"] == section(lead), "EVENT_SECTION_MISMATCH")
+        allowed = {symbol for key in story_ids for symbol in alerts[key]["symbols"]}
+        _require(isinstance(event.get("symbols"), list) and all(symbol in allowed for symbol in event["symbols"]), "EVENT_SYMBOL_NOT_CAPTURED")
+        _require(isinstance(event.get("indirect_symbols"), list) and all(symbol in allowed for symbol in event["indirect_symbols"]), "EVENT_INDIRECT_SYMBOL_NOT_CAPTURED")
+        _require(not set(event["symbols"]) & set(event["indirect_symbols"]), "EVENT_SYMBOL_BOTH_DIRECT_AND_INDIRECT")
+        _require(isinstance(event.get("topics"), list) and all(isinstance(tag, str) and tag for tag in event["topics"]), "INVALID_EVENT_TOPICS")
+        _require(type(event.get("independent_confirmation")) is bool and event["independent_confirmation"] is False, "EVENT_CONFIRMATION_NOT_ESTABLISHED")
+        changes = event.get("what_changed")
+        _require(isinstance(changes, list) and bool(changes) and all(isinstance(c, str) and bool(c.strip()) for c in changes), "EVENT_CHANGE_EXPLANATION_REQUIRED")
+        sources = event.get("sources")
+        _require(isinstance(sources, list) and len(sources) == len(set(story_ids)), "EVENT_SOURCES_REQUIRED")
+        for source in sources:
+            _require(isinstance(source, dict) and source.get("story_id") in story_ids and isinstance(source.get("name"), str)
+                     and bool(source["name"]) and safe_url(source.get("url")), "INVALID_EVENT_SOURCE")
+            if source.get("published_at") is not None:
+                timestamp(source["published_at"])
+        _require(isinstance(event.get("kept_separate"), list), "EVENT_SEPARATIONS_REQUIRED")
+        for field in ("published_at", "earliest_published_at", "event_time"):
+            if event.get(field) is not None:
+                timestamp(event[field])
+        for field in ("first_observed_at", "last_update_at", "assessed_at"):
+            timestamp(event.get(field))
+        _require(event.get("event_time") is None or isinstance(event.get("event_time_basis"), str), "EVENT_TIME_BASIS_REQUIRED")
+        age = event.get("age_minutes")
+        _require(age is None or (type(age) is int and age >= 0), "INVALID_EVENT_AGE")
+        if age is None:
+            _require(event.get("published_at") is None, "EVENT_AGE_REQUIRED_WITH_PUBLICATION")
+    return block
 
 
 def validate_feed(feed: dict) -> dict:
@@ -243,11 +326,22 @@ def validate_feed(feed: dict) -> dict:
             _require(isinstance(selection.get("reference"), str) and bool(selection["reference"]), "SELECTION_REFERENCE_REQUIRED")
             _require(isinstance(selection.get("evidence"), list) and all(isinstance(e, str) and bool(e) and e in evidence_text for e in selection["evidence"]), "INVALID_SELECTION_EVIDENCE")
             basis = selection.get("ticker_basis")
-            if basis is not None:
-                _require(isinstance(basis, dict) and isinstance(basis.get("inferred"), list)
-                         and all(isinstance(s, str) and s in alert["symbols"] for s in basis["inferred"]) and bool(basis["inferred"]), "INVALID_TICKER_BASIS")
-                topics = basis.get("topics")
-                _require(isinstance(topics, dict) and topics and all(isinstance(v, str) and bool(v) and v in evidence_text for v in topics.values()), "TICKER_BASIS_EVIDENCE_REQUIRED")
+            _require(basis is None, "TOPIC_TICKERS_NO_LONGER_ASSIGNED")
+        exposure = alert.get("topic_exposure")
+        if exposure is not None:
+            _require(isinstance(exposure, dict), "INVALID_TOPIC_EXPOSURE")
+            for topic, entry in exposure.items():
+                _require(isinstance(topic, str) and bool(topic) and isinstance(entry, dict)
+                         and isinstance(entry.get("symbols"), list) and bool(entry["symbols"])
+                         and all(isinstance(s, str) and re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,14}", s) for s in entry["symbols"])
+                         and isinstance(entry.get("evidence"), str) and bool(entry["evidence"]) and entry["evidence"] in evidence_text
+                         and isinstance(entry.get("explanation"), str) and bool(entry["explanation"].strip())
+                         and isinstance(entry.get("reference"), str) and bool(entry["reference"].strip()), "INVALID_TOPIC_EXPOSURE")
+                _require(not set(entry["symbols"]) & set(selection.get("headline_symbols") or []), "TOPIC_EXPOSURE_DUPLICATES_NAMED_SYMBOL")
+        tags = alert.get("topics")
+        if tags is not None:
+            _require(isinstance(tags, dict) and all(isinstance(key, str) and bool(key) and isinstance(value, str)
+                                                    and bool(value) and value in evidence_text for key, value in tags.items()), "TOPIC_TAG_EVIDENCE_REQUIRED")
         if "credibility" in alert:
             credibility = alert["credibility"]
             _require(isinstance(credibility, dict) and credibility.get("tier") in CREDIBILITY_TIERS
@@ -265,6 +359,8 @@ def validate_feed(feed: dict) -> dict:
         fresh = feed["freshness"]
         _require(isinstance(fresh, dict) and fresh.get("state") in {"CURRENT", "STALE", "UNKNOWN"}, "INVALID_FRESHNESS")
         timestamp(fresh.get("assessed_at"))
+    if "events" in feed:
+        validate_events(feed["events"], feed)
     if "briefing" in feed:
         from .briefing import validate
         validate(feed["briefing"], feed)

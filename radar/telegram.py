@@ -331,6 +331,11 @@ def _message(outcome, chat, kind):
     destination = message.get("chat")
     valid = (_positive_int(message.get("message_id")) and isinstance(destination, dict)
              and type(destination.get("id")) is int and destination["id"] == chat)
+    if kind == "text":
+        text = message.get("text")
+        if not valid or not isinstance(text, str) or not text.strip():
+            return {"status": "DELIVERY_UNKNOWN", "reason": "MESSAGE_IDENTITY_NOT_CONFIRMED"}
+        return {"status": "SENT", "message_id": message["message_id"], "file_identity_hash": model.digest(text[:64])}
     media = message.get(kind)
     if kind == "photo":
         media = media[-1] if isinstance(media, list) and media else None
@@ -358,7 +363,7 @@ def _load_state(path):
             for batch in destination["batches"]:
                 if batch["status"] not in _RECEIPT_STATES | {"PARTIAL"} or not isinstance(batch["pages"], list) or not batch["pages"]:
                     raise ValueError
-                receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else [])
+                receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else []) + ([batch["links"]] if batch.get("links") else [])
                 for receipt in receipts:
                     if receipt["status"] not in _RECEIPT_STATES or not _HASH.fullmatch(receipt["sha256"]):
                         raise ValueError
@@ -375,6 +380,8 @@ def _batch_result(batch, *, status=None, reason=None, **extra):
     fields = {"pages": copy.deepcopy(batch["pages"]), "content_id": batch["content_id"], "batch_id": batch["batch_id"]}
     if batch.get("report"):
         fields["report"] = copy.deepcopy(batch["report"])
+    if batch.get("links"):
+        fields["links"] = copy.deepcopy(batch["links"])
     return _result(status or batch["status"], reason, **fields, **extra)
 
 
@@ -384,7 +391,7 @@ def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope
     for batch in destination["batches"]:
         if batch["status"] == "SENT":
             continue
-        receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else [])
+        receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else []) + ([batch["links"]] if batch.get("links") else [])
         uncertain = any(r["status"] in {"PENDING", "DELIVERY_UNKNOWN"} for r in receipts)
         if uncertain:
             for receipt in receipts:
@@ -410,6 +417,12 @@ def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope
     if include_report:
         batch["report"] = {"sha256": _sha(report["data"]), "status": "NOT_ATTEMPTED", "attempts": 0}
         jobs.append((batch["report"], report))
+    if (feed.get("events") or {}).get("events"):
+        # An image cannot carry a clickable link, so the same events go out as one text message.
+        from .events import links_message
+        links = links_message(feed, feed["events"]["events"], _now())
+        batch["links"] = {"sha256": _sha(links.encode("utf-8")), "status": "NOT_ATTEMPTED", "attempts": 0}
+        jobs.append((batch["links"], {"field": "text", "data": links}))
     destination["batches"].append(batch)
     attempted_upload = False
     try:
@@ -421,12 +434,16 @@ def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope
                 receipt.update(status="PENDING", attempts=receipt["attempts"] + 1)
                 batch["status"] = "PENDING"
                 storage.write_json(state_path, state)  # Durable BEFORE a request may be accepted.
-                caption = (f"Market Catalyst Radar | Information only | Page {receipt['page']}/{len(files)}"
-                           if file["field"] == "photo" else "Market Catalyst Radar | Information-only full report")
-                fields = {"chat_id": chat, "caption": caption[:1024]}
-                method = "sendPhoto" if file["field"] == "photo" else "sendDocument"
                 attempted_upload = True
-                outcome = _message(_call(transport, method, fields, file), chat, file["field"])
+                if file["field"] == "text":
+                    fields = {"chat_id": chat, "text": file["data"][:4096], "disable_web_page_preview": True}
+                    outcome = _message(_call(transport, "sendMessage", fields), chat, "text")
+                else:
+                    caption = (f"Market Catalyst Radar | Information only | Page {receipt['page']}/{len(files)}"
+                               if file["field"] == "photo" else "Market Catalyst Radar | Information-only full report")
+                    fields = {"chat_id": chat, "caption": caption[:1024]}
+                    method = "sendPhoto" if file["field"] == "photo" else "sendDocument"
+                    outcome = _message(_call(transport, method, fields, file), chat, file["field"])
                 receipt.pop("reason", None)
                 receipt.pop("retry_after", None)
                 receipt.update(outcome)

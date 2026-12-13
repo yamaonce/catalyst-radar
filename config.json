@@ -1,18 +1,73 @@
 {
   "schema_version": 1,
   "mode": "INFORMATION_ONLY",
-  "watchlist": ["NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "AMD", "GOOGL", "SPY", "QQQ", "BTC", "ETH", "AVGO", "TSM", "COIN"],
-  "source_ids": ["fed", "bls_jobs", "boe", "fdic", "yahoo_finance", "cnbc", "bbc_business", "guardian_business", "coindesk", "cointelegraph", "decrypt", "telegram_financialjuice", "telegram_watcherguru"],
+  "watchlist": [
+    "NVDA",
+    "TSLA",
+    "AAPL",
+    "MSFT",
+    "AMZN",
+    "META",
+    "AMD",
+    "GOOGL",
+    "SPY",
+    "QQQ",
+    "BTC",
+    "ETH",
+    "AVGO",
+    "TSM",
+    "COIN"
+  ],
+  "source_ids": [
+    "fed",
+    "bls_jobs",
+    "bls_latest",
+    "bls_cpi",
+    "bls_ppi",
+    "boe",
+    "fdic",
+    "yahoo_finance",
+    "cnbc",
+    "bbc_business",
+    "guardian_business",
+    "coindesk",
+    "cointelegraph",
+    "decrypt",
+    "nvidia_newsroom",
+    "apple_newsroom",
+    "tesla_ir",
+    "amazon_news",
+    "meta_newsroom",
+    "telegram_financialjuice",
+    "telegram_watcherguru"
+  ],
   "disabled_source_reasons": {
     "bea": "Disabled after 2026-12-07 live check: HTTP 406; no access bypass attempted.",
     "telegram_walter": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown.",
-    "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown."
+    "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown.",
+    "google_blog": "Disabled after the 2026-12-13 access probe: HTTP 200 but the body is an HTML page rather than a feed, so 0 records parse; no Alphabet feed coverage is claimed.",
+    "coinbase_blog": "Disabled after the 2026-12-13 access probe: the feed URL redirects to an HTML blog page, so 0 records parse; no access bypass attempted."
   },
   "lookback_hours": 48,
   "max_feed_age_minutes": 90,
-  "limits": {"positive": 4, "negative": 4, "other": 4, "social": 3},
-  "fonts": {"regular": null, "bold": null},
-  "render": {"engine": "auto", "cards": 5, "css_width": 540, "scale": 2},
+  "limits": {
+    "positive": 4,
+    "negative": 4,
+    "other": 4,
+    "social": 3,
+    "events": 5,
+    "background": 2
+  },
+  "fonts": {
+    "regular": null,
+    "bold": null
+  },
+  "render": {
+    "engine": "auto",
+    "cards": 5,
+    "css_width": 540,
+    "scale": 2
+  },
   "schedule": {
     "enabled": true,
     "execution": "cloud",
@@ -22,5 +77,19 @@
     "model_usage": "Qoder credits approved for the analysed briefings on both daily slots and one setup test; usage-dependent cost",
     "hosting": "Cloud deployment dep_00y62k9v6kj5s6154i2i is ACTIVE on 0 9,18 * * * Asia/Singapore (second slot added 2026-12-13 by the owner's explicit choice of two briefings over a silent day). Code arrives by public git clone of yamaonce/catalyst-radar at run start; TELEGRAM_* arrive as deployment environment_variables. First verified cloud delivery: run 20261212T180217Z-86a8c36bc498, Pillow fallback, 3 pages, Telegram message_ids 411-413.",
     "deployment_id": "dep_00y62k9v6kj5s6154i2i"
+  },
+  "events": {
+    "max_cards": 5,
+    "background_cards": 2,
+    "group_min_overlap": 0.5,
+    "group_strict_overlap": 0.7,
+    "group_max_hours": 36,
+    "history_days": 30,
+    "windows_minutes": {
+      "NEW_EVENT": 720,
+      "MEANINGFUL_UPDATE": 720,
+      "BACKGROUND": 2880
+    },
+    "group_corroborated_overlap": 0.34
   }
 }

@@ -1,7 +1,8 @@
-"""HTML/CSS sheet rendered to a 2x PNG by headless Chrome.
+"""HTML/CSS sheet rendered to 2x PNG pages by headless Chrome.
 
 Only local files and inline CSS are used: captured text is escaped, no remote resource is
 fetched, and no script runs, so untrusted headlines cannot reach the network or the shell.
+Cards are never split across pages: a card that does not fit moves whole to the next page.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ BROWSERS = (
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 )
+SECTIONS = (("happened", "WHAT HAPPENED"), ("impact", "POTENTIAL RELEVANCE · ANALYSIS"), ("unknown", "STILL UNKNOWN"))
 CSS = """
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
@@ -43,9 +45,13 @@ body { margin: 0; width: 540px; background: #060D1F; color: #F8FAFC;
 .brand { font-size: 15px; font-weight: 800; letter-spacing: .16em; line-height: 1.2; }
 .rule { width: 46px; height: 4px; border-radius: 2px; background: #38BDF8; margin-top: 8px; }
 .stamp { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px; color: #64748B; text-align: right; line-height: 1.5; }
+  font-size: 12px; color: #94A3B8; text-align: right; line-height: 1.5; }
 .fixture { margin-top: 14px; border: 1px solid #F59E0B; border-radius: 8px; padding: 7px 10px;
   color: #FBBF24; font-size: 11px; font-weight: 700; letter-spacing: .1em; }
+.summary { margin-top: 18px; }
+.summary-line { font-size: 16px; font-weight: 800; line-height: 1.3; color: #F8FAFC; }
+.summary-note { margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; color: #94A3B8; line-height: 1.5; }
 .split { margin-top: 18px; }
 .split-head { display: flex; justify-content: space-between; align-items: baseline;
   font-size: 11px; font-weight: 700; letter-spacing: .12em; }
@@ -58,19 +64,29 @@ body { margin: 0; width: 540px; background: #060D1F; color: #F8FAFC;
 .note { font-size: 11px; font-weight: 700; color: #FBBF24; letter-spacing: .04em; margin-top: 4px; }
 .cards { margin-top: 18px; display: flex; flex-direction: column; gap: 12px; }
 .card { background: #0D1B38; border: 1px solid #1E3A6E; border-left: 4px solid #38BDF8;
-  border-radius: 14px; padding: 13px 15px 14px; }
+  border-radius: 14px; padding: 14px 15px 15px; }
 .row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-.tk { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
+.tk { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px;
   font-weight: 700; letter-spacing: .06em; padding: 3px 7px; border-radius: 6px; color: #7DD3FC;
   background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.34); }
 .badge { font-size: 11px; font-weight: 800; letter-spacing: .1em; padding: 4px 8px; border-radius: 6px; }
 .src { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10.5px; color: #64748B; letter-spacing: .02em; }
-.hl { margin: 10px 0 0; font-size: 18px; font-weight: 700; line-height: 1.24; color: #F8FAFC; }
-.im { margin: 6px 0 0; font-size: 14px; line-height: 1.45; color: #94A3B8; }
+  font-size: 12px; color: #CBD5E1; letter-spacing: .02em; }
+.hl { margin: 11px 0 0; font-size: 18px; font-weight: 700; line-height: 1.26; color: #F8FAFC; }
+.im { margin: 9px 0 0; font-size: 14px; line-height: 1.45; color: #94A3B8; }
+.lb { display: block; font-size: 10px; font-weight: 800; letter-spacing: .13em; color: #64748B;
+  margin-bottom: 3px; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 11px;
+  padding-top: 10px; border-top: 1px solid #12234A; }
+.age { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+  font-weight: 700; color: #E2E8F0; }
+.chip { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; color: #94A3B8;
+  border: 1px solid #1E3A6E; border-radius: 999px; padding: 2px 7px; background: #0B1730; }
+.cnt { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; color: #64748B; }
 .foot { margin-top: 18px; padding-top: 12px; border-top: 1px solid #12234A;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px;
-  color: #4F6486; line-height: 1.6; }
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
+  color: #94A3B8; line-height: 1.6; }
 """
 
 
@@ -97,23 +113,40 @@ def _card_html(card: dict) -> str:
     pills = "".join('<span class="tk">' + escape(ticker) + "</span>" for ticker in card["tickers"])
     badge = ('<span class="badge" style="color:' + accent + ";background:" + accent + "1F;border:1px solid "
              + accent + '66">' + escape(card.get("badge") or LABEL[card["direction"]]) + "</span>")
-    return ('<article class="card" style="border-left-color:' + accent + '">'
-            + '<div class="row">' + pills + badge + '<span class="src">' + escape(card["source"]) + "</span></div>"
-            + '<h2 class="hl">' + escape(card["headline"]) + "</h2>"
-            + '<p class="im">' + escape(card["impact"]) + "</p></article>")
+    parts = ['<article class="card" style="border-left-color:' + accent + '">',
+             '<div class="row">' + pills + badge + '<span class="src">' + escape(card["source"]) + "</span></div>",
+             '<h2 class="hl">' + escape(card["headline"]) + "</h2>"]
+    for key, label in SECTIONS:
+        value = card.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append('<p class="im"><span class="lb">' + label + "</span>" + escape(value.strip()) + "</p>")
+    meta = ['<span class="age">' + escape(card["age"]) + "</span>"] if card.get("age") else []
+    meta += ['<span class="chip">' + escape(chip) + "</span>" for chip in card.get("chips") or [] if chip]
+    if card.get("count"):
+        meta.append('<span class="cnt">' + escape(card["count"]) + "</span>")
+    if meta:
+        parts.append('<div class="meta">' + "".join(meta) + "</div>")
+    parts.append("</article>")
+    return "".join(parts)
 
 
 def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH) -> str:
-    up, down, denominator = meta["up"], meta["down"], meta["denominator"]
-    segments = ['<i style="flex:' + str(up) + ';background:#10B981"></i>',
-                '<i style="flex:' + str(down) + ';background:#F43F5E"></i>']
-    if denominator > up + down:
-        segments.append('<i style="flex:' + str(denominator - up - down) + ';background:#16294F"></i>')
-    track = '<div class="split-track">' + ("".join(segments) if denominator else '<i style="flex:1;background:#16294F"></i>') + "</div>"
-    split = ('<section class="split"><div class="split-head">'
-             + '<span style="color:#34D399">' + str(up) + " BULLISH ▲</span>"
-             + '<span style="color:#FB7185">' + str(down) + " BEARISH ▼</span></div>" + track
-             + '<div class="split-note">' + escape(meta["split_note"]) + "</div></section>")
+    if meta.get("summary_line"):
+        head = ('<section class="summary"><div class="summary-line">' + escape(meta["summary_line"]) + "</div>"
+                + ('<div class="summary-note">' + escape(meta["split_note"]) + "</div>" if meta.get("split_note") else "")
+                + "</section>")
+    else:
+        up, down, denominator = meta["up"], meta["down"], meta["denominator"]
+        segments = ['<i style="flex:' + str(up) + ';background:#10B981"></i>',
+                    '<i style="flex:' + str(down) + ';background:#F43F5E"></i>']
+        if denominator > up + down:
+            segments.append('<i style="flex:' + str(denominator - up - down) + ';background:#16294F"></i>')
+        track = ('<div class="split-track">'
+                 + ("".join(segments) if denominator else '<i style="flex:1;background:#16294F"></i>') + "</div>")
+        head = ('<section class="split"><div class="split-head">'
+                + '<span style="color:#34D399">' + str(up) + " BULLISH ▲</span>"
+                + '<span style="color:#FB7185">' + str(down) + " BEARISH ▼</span></div>" + track
+                + '<div class="split-note">' + escape(meta["split_note"]) + "</div></section>")
     fixture = '<div class="fixture">' + escape(model.FIXTURE_LABEL) + "</div>" if meta.get("is_fixture") else ""
     notes = "".join('<div class="note">' + escape(note) + "</div>" for note in meta.get("notes", []))
     stamp = "".join("<div>" + escape(line) + "</div>" for line in meta["stamp"])
@@ -123,7 +156,7 @@ def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH) -> str
             "<title>Market Catalyst Radar</title><style>" + CSS + f"body,.sheet{{width:{css_width}px}}</style></head>"
             "<body><div class=\"sheet\">"
             "<div class=\"masthead\"><div><div class=\"brand\">MARKET CATALYST RADAR</div><div class=\"rule\"></div></div>"
-            '<div class="stamp">' + stamp + "</div></div>" + fixture + split
+            '<div class="stamp">' + stamp + "</div></div>" + fixture + head
             + ('<div class="notes">' + notes + "</div>" if notes else "")
             + '<div class="cards">' + "".join(_card_html(card) for card in cards) + "</div>"
             + '<div class="foot">' + foot + "</div></div></body></html>")
@@ -154,6 +187,83 @@ def _measure(path: Path) -> tuple[int, int]:
         return flat.width, (box[3] if box else 0)
 
 
+def _page_names(index: int) -> tuple[str, str]:
+    if index == 0:
+        return "catalyst_infographic.png", "catalyst_sheet.html"
+    return "catalyst_infographic_p%d.png" % (index + 1), "catalyst_sheet_p%d.html" % (index + 1)
+
+
+def _render_page(cards: list[dict], meta: dict, output_dir: Path, index: int, binary: Path, profile: Path,
+                 css_width: int, scale: int) -> dict | None:
+    """Render one page; None means these cards do not fit and the caller must take fewer."""
+    image_name, markup_name = _page_names(index)
+    markup = sheet_html(cards, meta, css_width)
+    sheet_path = output_dir / markup_name
+    sheet_path.write_text(markup, encoding="utf-8")
+    target = output_dir / image_name
+    css_height = model.PAGE_MAX_HEIGHT // scale
+    _shoot(binary, sheet_path, target, profile, css_width, css_height, scale)
+    width, inked = _measure(target)
+    if width != css_width * scale:
+        raise RuntimeError("BROWSER_SHEET_WIDTH_MISMATCH")
+    height = inked + BOTTOM_PAD * scale
+    if inked >= css_height * scale or not model.PAGE_MIN_HEIGHT <= height <= model.PAGE_MAX_HEIGHT:
+        return None
+    with Image.open(target) as image:
+        image.convert("RGB").crop((0, 0, width, height)).save(target, format="PNG", optimize=False, compress_level=9)
+    data = target.read_bytes()
+    return {"path": target, "data": data, "width": width, "height": height, "blocks": [],
+            "card_index": list(range(len(cards))),
+            "engine": {"name": "headless-chrome", "binary": str(binary), "css_width": css_width, "scale": scale,
+                       "page": index + 1, "cards": len(cards), "css_height": css_height, "inked_bottom": inked,
+                       "clipping_detected": False, "markup": str(sheet_path),
+                       "markup_sha256": hashlib.sha256(markup.encode()).hexdigest(),
+                       "fonts": "browser-resolved system sans and monospace"}}
+
+
+def render_pages(cards: list[dict], meta: dict, output_dir: Path, binary: Path | None = None,
+                 css_width: int = CSS_WIDTH, scale: int = SCALE) -> list[dict]:
+    """Paginate whole cards: a card that does not fit starts the next page instead of being cut."""
+    if not cards:
+        raise ValueError("WEB_REQUIRES_AT_LEAST_ONE_CARD")
+    if type(css_width) is not int or type(scale) is not int or not 320 <= css_width <= 1200 or not 1 <= scale <= 4:
+        raise ValueError("INVALID_SHEET_DIMENSIONS")
+    binary = binary or browser_path()
+    if binary is None:
+        raise RuntimeError("NO_BROWSER_BINARY")
+    output_dir = Path(output_dir).resolve()
+    pages, offset = [], 0
+    profile = Path(tempfile.mkdtemp(prefix="radar-chrome-"))
+    try:
+        while offset < len(cards):
+            remaining = len(cards) - offset
+            for take in range(remaining, 0, -1):
+                payload = _render_page(cards[offset:offset + take], meta, output_dir, len(pages), binary, profile,
+                                       css_width, scale)
+                if payload is not None:
+                    payload["card_index"] = list(range(offset, offset + take))
+                    pages.append(payload)
+                    offset += take
+                    break
+            else:
+                # A single card taller than a page: publish a concise card and keep detail in the report.
+                card = dict(cards[offset])
+                for key in ("happened", "unknown"):
+                    card.pop(key, None)
+                impact = card.get("impact") or ""
+                card["impact"] = " ".join(impact.split()[:16]) + (" …" if len(impact.split()) > 16 else "")
+                card["count"] = "Condensed to fit one page · full text in catalyst_brief.md"
+                payload = _render_page([card], meta, output_dir, len(pages), binary, profile, css_width, scale)
+                if payload is None:
+                    raise RuntimeError("BROWSER_SHEET_OVERFLOW")
+                payload["card_index"] = [offset]
+                pages.append(payload)
+                offset += 1
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+    return pages
+
+
 def render_sheet(cards: list[dict], meta: dict, output_dir: Path, binary: Path | None = None,
                  css_width: int = CSS_WIDTH, scale: int = SCALE) -> dict:
     if not cards:
@@ -164,29 +274,11 @@ def render_sheet(cards: list[dict], meta: dict, output_dir: Path, binary: Path |
     if binary is None:
         raise RuntimeError("NO_BROWSER_BINARY")
     output_dir = Path(output_dir).resolve()
-    markup = sheet_html(cards, meta, css_width)
-    sheet_path = output_dir / "catalyst_sheet.html"
-    sheet_path.write_text(markup, encoding="utf-8")
-    target = output_dir / "catalyst_infographic.png"
-    css_height = model.PAGE_MAX_HEIGHT // scale
     profile = Path(tempfile.mkdtemp(prefix="radar-chrome-"))
     try:
-        _shoot(binary, sheet_path, target, profile, css_width, css_height, scale)
-        width, inked = _measure(target)
-        height = inked + BOTTOM_PAD * scale
-        if width != css_width * scale:
-            raise RuntimeError("BROWSER_SHEET_WIDTH_MISMATCH")
-        if inked >= css_height * scale:
-            raise RuntimeError("BROWSER_SHEET_OVERFLOW")
-        if not model.PAGE_MIN_HEIGHT <= height <= model.PAGE_MAX_HEIGHT:
-            raise RuntimeError("BROWSER_SHEET_HEIGHT_OUT_OF_BOUNDS")
-        with Image.open(target) as image:
-            image.convert("RGB").crop((0, 0, width, height)).save(target, format="PNG", optimize=False, compress_level=9)
+        payload = _render_page(cards, meta, output_dir, 0, binary, profile, css_width, scale)
     finally:
         shutil.rmtree(profile, ignore_errors=True)
-    data = target.read_bytes()
-    return {"path": target, "data": data, "width": width, "height": height, "blocks": [],
-            "engine": {"name": "headless-chrome", "binary": str(binary), "css_width": css_width, "scale": scale,
-                       "css_height": css_height, "inked_bottom": inked, "clipping_detected": False,
-                       "markup": str(sheet_path), "markup_sha256": hashlib.sha256(markup.encode()).hexdigest(),
-                       "fonts": "browser-resolved system sans and monospace"}}
+    if payload is None:
+        raise RuntimeError("BROWSER_SHEET_OVERFLOW")
+    return payload

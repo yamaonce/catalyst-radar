@@ -39,7 +39,7 @@ SECTIONS = {
     "other": "Watchlist & market news",
     "social": "Social mentions",
 }
-DEFAULT_LIMITS = {"positive": 4, "negative": 4, "other": 4, "social": 3}
+DEFAULT_LIMITS = {"positive": 4, "negative": 4, "other": 4, "social": 3, "events": 5, "background": 2}
 FONT_PAIRS = (
     ("/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
@@ -875,29 +875,42 @@ def _alert_tier(alert: dict) -> str:
     return "RUMOR" if model.section(alert) == "social" else "WIRE"
 
 
+def _direct_symbols(alert: dict) -> set[str]:
+    selection = alert.get("selection", {})
+    direct = set(selection.get("headline_symbols") or [])
+    publisher = (selection.get("publisher_entity") or {}).get("symbol")
+    if publisher:
+        direct.add(publisher)
+    return direct
+
+
 def _card_pills(alerts: dict, ids: list[str]) -> tuple[list[str], list[str]]:
-    tally = {}
+    """Pills come only from names printed in the capture or a company's own feed, plus topic tags.
+
+    Symbols that appear only in the body, or only through a stated topic, are reported as indirect
+    exposure and never become a ticker pill on the card.
+    """
+    named, tags, macro, indirect = {}, set(), False, set()
     for key in ids:
         alert = alerts[key]
-        selection = alert.get("selection", {})
-        named = set(alert["symbols"]) - set((selection.get("ticker_basis") or {}).get("inferred", []))
-        ranked_symbols = alert["potential_impact"] in {"POSITIVE", "NEGATIVE", "MIXED"}
-        ordered = list(dict.fromkeys((selection.get("headline_symbols") or []) + alert["symbols"]))
-        for rank, symbol in enumerate(ordered):
-            entry = tally.setdefault(symbol, [0, rank, False, False])
-            entry[0] += 1
-            entry[1] = min(entry[1], rank)
-            entry[2] = entry[2] or symbol in named
-            entry[3] = entry[3] or ranked_symbols
-    macro = any(alerts[key].get("scope") == "MARKET_WIDE" for key in ids)
-    if not tally:
-        return (["$MACRO"] if macro else []), []
-    ordered = sorted(tally, key=lambda symbol: (-tally[symbol][0], not tally[symbol][3], tally[symbol][1], symbol))
-    chosen = ordered[:2 if macro else 3]
-    if macro:
-        chosen.insert(0, "MACRO")
-    inferred = [symbol for symbol in chosen if symbol != "MACRO" and not tally[symbol][2]]
-    return ["$" + symbol for symbol in chosen], inferred
+        direct = _direct_symbols(alert)
+        for symbol in alert.get("selection", {}).get("headline_symbols") or []:
+            named.setdefault(symbol, 0)
+        publisher = (alert.get("selection", {}).get("publisher_entity") or {}).get("symbol")
+        if publisher:
+            named.setdefault(publisher, 1)
+        macro = macro or alert.get("scope") == "MARKET_WIDE"
+        tags.update((alert.get("topics") or {}).keys())
+        indirect |= set(alert["symbols"]) - direct
+        for entry in (alert.get("topic_exposure") or {}).values():
+            indirect |= set(entry["symbols"])
+    pills = ["$MACRO"] if macro else []
+    pills += ["$" + symbol for symbol in sorted(named, key=lambda item: (named[item], item))][:2 if macro else 3]
+    for tag in sorted(tags):
+        if len(pills) >= 3:
+            break
+        pills.append(tag)
+    return pills[:3] or (["$MACRO"] if macro else []), sorted(indirect)
 
 
 def _card_direction(alerts: dict, ids: list[str]) -> str:
@@ -933,8 +946,39 @@ def _card_badge(alerts: dict, ids: list[str], social: bool) -> tuple[str, str | 
     return direction, "RUMOR" if _alert_tier(alerts[ordered[0]]) == "RUMOR" else "UNVERIFIED", web.SOCIAL_ACCENT
 
 
+def _event_lookups(feed: dict) -> tuple[dict, dict]:
+    listed = (feed.get("events") or {}).get("events") or []
+    return ({event["lead_story_id"]: event for event in listed},
+            {story: event for event in listed for story in event["story_ids"]})
+
+
+def _sentences(text: str, count: int = 2) -> str | None:
+    parts = [part.strip() for part in re.split(r"(?<=[.!?])\s+", (text or "").strip()) if part.strip()]
+    return " ".join(parts[:count]) or None
+
+
+def _event_fields(event: dict | None, alert: dict, generated) -> dict:
+    """The labelled card sections: what the capture says, why it may matter, what is still open."""
+    from . import events as event_layer
+    if not event:
+        return {"event_id": None, "age": None, "chips": [], "happened": None, "unknown": None, "count": None}
+    happened = _sentences(alert["summary"])
+    if happened == _sentences(alert["headline"]):
+        happened = None
+    articles = event["article_count"]
+    return {"event_id": event["event_id"], "age": event_layer.age_text(event, generated),
+            "chips": ["EVIDENCE · " + event["evidence_status"].replace("_", " "),
+                      event["update_status"].replace("_", " "),
+                      "RELATIONSHIP · " + event["relationship"],
+                      "LINKS · %d" % len(event["sources"])],
+            "happened": happened, "unknown": event.get("confirmation_note"),
+            "count": "%d article%s · 1 event" % (articles, "" if articles == 1 else "s")}
+
+
 def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list[dict]]:
     alerts = {alert["story_id"]: alert for alert in feed["alerts"]}
+    by_lead, by_story = _event_lookups(feed)
+    generated = model.timestamp(feed["generated_at"])
     drafts = []
     if "briefing" in feed:
         for item in _briefing_order(feed, alerts):
@@ -942,12 +986,14 @@ def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list
             pills, inferred = _card_pills(alerts, ids)
             social = briefing.item_section(item, alerts) == "social"
             direction, badge, accent = _card_badge(alerts, ids, social)
+            event = next((by_story[key] for key in ids if key in by_story), None)
             drafts.append({"briefing_id": "B-" + model.digest(item)[:10].upper(), "priority": item["priority"],
                            "story_ids": ids, "inferred_tickers": inferred, "social": social,
                            "tickers": pills, "direction": direction, "badge": badge, "accent": accent,
                            "headline": item["title"], "impact": item["why_it_matters"],
                            "source": _card_source(alerts, ids),
-                           "watch_next": item["watch_next"], "uncertainty": item["uncertainty"]})
+                           "watch_next": item["watch_next"], "uncertainty": item["uncertainty"],
+                           **_event_fields(event, alerts[ids[0]], generated)})
     else:
         selected = model.select_alerts(feed, limits)
         for key in ("positive", "negative", "other", "social"):
@@ -958,12 +1004,14 @@ def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list
                 direction, badge, accent = _card_badge(alerts, ids, social)
                 impact = alert["impact_explanation"] if alert["potential_impact"] != "UNKNOWN" else (
                     alert.get("context", {}).get("note") or alert["impact_explanation"])
+                event = by_lead.get(alert["story_id"]) or by_story.get(alert["story_id"])
                 drafts.append({"briefing_id": "S-" + alert["story_id"][:10].upper(), "priority": "LEAD" if key in {"positive", "negative"} else "WATCH",
                                "story_ids": ids, "inferred_tickers": inferred, "social": social,
                                "tickers": pills, "direction": direction, "badge": badge, "accent": accent,
                                "headline": alert["headline"],
                                "impact": impact, "source": _card_source(alerts, ids),
-                               "watch_next": None, "uncertainty": None})
+                               "watch_next": None, "uncertainty": None,
+                               **_event_fields(event, alert, generated)})
     return drafts[:maximum], drafts[maximum:]
 
 
@@ -983,6 +1031,7 @@ def _web_meta(feed: dict, mix: dict, cards: list[dict], dropped: list[dict]) -> 
         footer.append(f"{len(dropped)} theme{'s' if len(dropped) > 1 else ''} kept in the report only")
     footer.append("Audit trail: catalyst_brief.md")
     return {"is_fixture": feed["is_fixture"], "up": mix["positive"], "down": mix["negative"], "denominator": denominator,
+            "summary_line": (feed.get("events") or {}).get("summary_line"),
             "split_note": note, "notes": _header_notes(feed), "generated_at": model.iso(generated),
             "stamp": [_time(feed["generated_at"], model.SGT) + " SGT", _time(feed["generated_at"]) + " UTC"],
             "footer": footer}
@@ -992,19 +1041,24 @@ def _render_web_page(feed: dict, output_dir: Path, limits: dict, options: dict) 
     cards, dropped = _web_cards(feed, limits, options["cards"])
     if not cards:
         raise ValueError("NO_CARDS_TO_RENDER")
-    payload = web.render_sheet(cards, _web_meta(feed, model.story_mix(feed), cards, dropped), output_dir,
-                              css_width=options["css_width"], scale=options["scale"])
-    audit = {"engine": payload["engine"]["name"], "cards": len(cards), "sheet": payload["engine"],
+    payloads = web.render_pages(cards, _web_meta(feed, model.story_mix(feed), cards, dropped), output_dir,
+                                css_width=options["css_width"], scale=options["scale"])
+    audit = {"engine": payloads[0]["engine"]["name"], "cards": len(cards), "pages": len(payloads),
+             "sheet": payloads[0]["engine"],
              "dropped_themes": [{"briefing_id": card["briefing_id"], "title": card["headline"]} for card in dropped],
              "entries": [{"card_id": card["briefing_id"], "priority": card["priority"], "social": card["social"],
                           "tickers": card["tickers"], "inferred_tickers": card["inferred_tickers"],
-                          "direction": card["direction"], "source_tag": card["source"], "story_ids": card["story_ids"]}
-                         for card in cards]}
-    payload["blocks"] = [{"kind": "card", "role": "web_card", "card_id": card["briefing_id"],
-                          "section": "social" if card["social"] else "news", "priority": card["priority"],
-                          "direction": card["direction"], "tickers": card["tickers"], "headline": card["headline"],
-                          "impact": card["impact"], "source": card["source"]} for card in cards]
-    return [payload], audit
+                          "direction": card["direction"], "source_tag": card["source"], "story_ids": card["story_ids"],
+                          "event_id": card.get("event_id"), "age": card.get("age")} for card in cards]}
+    for payload in payloads:
+        payload["blocks"] = [{"kind": "card", "role": "web_card", "card_id": cards[index]["briefing_id"],
+                              "section": "social" if cards[index]["social"] else "news",
+                              "priority": cards[index]["priority"], "direction": cards[index]["direction"],
+                              "tickers": cards[index]["tickers"], "headline": cards[index]["headline"],
+                              "impact": cards[index]["impact"], "source": cards[index]["source"],
+                              "event_id": cards[index].get("event_id"), "age": cards[index].get("age")}
+                             for index in payload["card_index"]]
+    return payloads, audit
 
 
 def render_feed(feed: dict, output_dir: Path, *, limits: dict | None = None,
@@ -1068,7 +1122,7 @@ def render_feed(feed: dict, output_dir: Path, *, limits: dict | None = None,
 
 def _render_source_pages(layout, feed, mix, displayed, omitted, output_dir, selected):
     pages = [_new_page(layout, feed, mix, displayed, omitted, True)]
-    for key in DEFAULT_LIMITS:
+    for key in ("positive", "negative", "other", "social"):
         alerts = selected[key]
         if not alerts:
             if key == "other" or (key in {"positive", "negative"} and displayed and not mix[key]):

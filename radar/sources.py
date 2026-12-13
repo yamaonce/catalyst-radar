@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .model import NON_FAILING_SOURCE_STATES, assess_freshness, digest, iso, safe_url, select_alerts, timestamp, validate_feed
+from . import events
 from .net import tls_context
 from .storage import atomic_write, read_json, write_json
 
@@ -26,6 +27,8 @@ class Source:
     parser: str = "rss"
     scope: str = "SYMBOL_OR_UNKNOWN"
     tier: str = ""
+    owner: str = ""
+    window_limited: str = "Feed exposes only its most recent items; older releases are not retrievable here."
 
 
 CREDIBILITY_TIERS = {
@@ -48,13 +51,26 @@ SOURCES = {source.id: source for source in (
     Source("decrypt", "Decrypt", "https://decrypt.co/feed", "NEWS", tier="WIRE"),
     Source("boe", "Bank of England", "https://www.bankofengland.co.uk/rss/news", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
     Source("fdic", "FDIC / official press releases", "https://public.govdelivery.com/topics/USFDIC_26/feed.rss", "PRIMARY", tier="WIRE"),
+    Source("bls_latest", "Bureau of Labor Statistics / latest releases", "https://www.bls.gov/feed/bls_latest.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
+    Source("bls_cpi", "Bureau of Labor Statistics / consumer prices (CPI)", "https://www.bls.gov/feed/cpi.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
+    Source("bls_ppi", "Bureau of Labor Statistics / producer prices (PPI)", "https://www.bls.gov/feed/ppi.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
+    Source("nvidia_newsroom", "NVIDIA newsroom (company-published)", "https://nvidianews.nvidia.com/rss.xml", "PRIMARY", tier="WIRE", owner="NVDA"),
+    Source("apple_newsroom", "Apple Newsroom (company-published)", "https://www.apple.com/newsroom/rss-feed.rss", "PRIMARY", tier="WIRE", owner="AAPL"),
+    Source("tesla_ir", "Tesla investor relations (company-published)", "https://ir.tesla.com/rss.xml", "PRIMARY", tier="WIRE", owner="TSLA"),
+    Source("amazon_news", "Amazon news (company-published)", "https://www.aboutamazon.com/rss/feed.rss", "PRIMARY", tier="WIRE", owner="AMZN"),
+    Source("meta_newsroom", "Meta Newsroom (company-published)", "https://about.fb.com/news/feed/", "PRIMARY", tier="WIRE", owner="META"),
+    Source("google_blog", "Google/Alphabet blog", "https://blog.google/feed/", "NEWS", tier="WIRE", owner="GOOGL"),
+    Source("coinbase_blog", "Coinbase blog", "https://blog.coinbase.com/feed", "NEWS", tier="WIRE", owner="COIN"),
     Source("telegram_walter", "Telegram @WalterBloomberg", "https://t.me/s/WalterBloomberg", "SOCIAL", "telegram", tier="AGGREGATOR"),
     Source("telegram_watcherguru", "Telegram @watcherguru", "https://t.me/s/watcherguru", "SOCIAL", "telegram", tier="AGGREGATOR"),
     Source("telegram_financialjuice", "Telegram @FinancialJuice", "https://t.me/s/FinancialJuice", "SOCIAL", "telegram", tier="AGGREGATOR"),
     Source("telegram_livesquaw", "Telegram @livesquaw", "https://t.me/s/livesquaw", "SOCIAL", "telegram", tier="AGGREGATOR"),
 )}
 DISABLED = {
-    "sec_edgar": "Disabled: SEC fair-access owner contact is not configured; no SEC access claimed.",
+    "sec_edgar": "Disabled: measured 2026-12-13 from this machine and from the cloud sandbox, every public EDGAR endpoint "
+                 "(browse-edgar, data.sec.gov, efts.sec.gov full-text search) returned HTTP 403 from Server: AkamaiGHost with an identical "
+                 "4818-byte HTML body even when the SEC-required identifying User-Agent was sent. That is an edge/network block, not a "
+                 "missing API key, so no SEC filing coverage is claimed and no access route is bypassed.",
     "x": "Disabled: no authorized X API access configured; no scraping or paid subscription added.",
     "reddit": "Disabled: no authorized Reddit data interface configured.",
     "stocktwits": "Disabled: no supported authenticated data interface configured.",
@@ -67,12 +83,15 @@ ALIASES = {
     "BTC": ("bitcoin",), "ETH": ("ethereum",), "AVGO": ("broadcom",), "TSM": ("tsmc",),
     "COIN": ("coinbase",),
 }
-TOPIC_TICKERS = (
+TOPIC_EXPOSURE = (
     ("china_tech_friction",
      r"\b(?:china|chinese|beijing)\b[^.;]{0,90}\b(?:us|u\.s\.|united states|washington|america|american|export|chip|chips|semiconductor|tech|tariff|tariffs|sanction|restrictions?|bills?)\b"
      r"|\b(?:us|u\.s\.|export controls?|chip|chips|semiconductor|tech|tariff|tariffs|sanctions?|restrictions?)\b[^.;]{0,90}\b(?:china|chinese|beijing)\b",
-     ("NVDA", "AMD")),
+     ("NVDA", "AMD"),
+     "The story is about US-China technology friction, not about this company. These watchlist names are recorded as possible "
+     "indirect exposure because they sell into the affected supply chain; the capture does not name them."),
 )
+EXPOSURE_REFERENCE = "topic-exposure-v1"
 MAX_BYTES = 3_000_000
 
 
@@ -298,16 +317,18 @@ def match_symbols(text: str, watchlist: list[str]) -> list[str]:
     return sorted(found)
 
 
-def topic_symbols(text: str, watchlist: list[str]) -> dict:
-    """Symbols inferred from a stated topic rather than a named company."""
-    inferred = {}
-    for topic, pattern, symbols in TOPIC_TICKERS:
+def topic_exposure(text: str, watchlist: list[str], named: list[str]) -> dict:
+    """Possible indirect exposure recorded as an explanation; it never adds a ticker to the story."""
+    exposure = {}
+    for topic, pattern, symbols, explanation in TOPIC_EXPOSURE:
         match = re.search(pattern, text, re.I)
-        if match:
-            listed = tuple(symbol for symbol in symbols if symbol in watchlist)
-            if listed:
-                inferred[topic] = {"symbols": list(listed), "evidence": match.group()}
-    return inferred
+        if not match:
+            continue
+        listed = [symbol for symbol in symbols if symbol in watchlist and symbol not in named]
+        if listed:
+            exposure[topic] = {"symbols": listed, "evidence": match.group(), "explanation": explanation,
+                               "reference": EXPOSURE_REFERENCE}
+    return exposure
 
 
 HEDGE = r"\b(?:not|no|never|denies|denied|refutes?|may|might|could|would|if|rumou?r|reportedly|expected|anticipates?|plans?\s+to|allegedly|set\s+to|poised\s+to)\b|\?"
@@ -476,13 +497,18 @@ def normalize(record: dict, source: Source, captured: str, watchlist: list[str],
     result.update(briefing_metadata(record, watchlist))
     result["credibility"] = {"tier": source.tier or ("WIRE" if source.kind != "SOCIAL" else "AGGREGATOR"),
                              "reference": "credibility-tiers-v1", "basis": source.name}
-    if not result["selection"]["headline_symbols"]:
-        inferred = topic_symbols(record["headline"], watchlist)
-        if inferred:
-            extra = sorted({symbol for entry in inferred.values() for symbol in entry["symbols"]})
-            result["symbols"] = sorted(set(result["symbols"]) | set(extra))
-            result["selection"]["ticker_basis"] = {"inferred": extra,
-                                                   "topics": {topic: entry["evidence"] for topic, entry in inferred.items()}}
+    named = result["selection"]["headline_symbols"]
+    if source.owner and source.owner in watchlist:
+        result["selection"]["publisher_entity"] = {
+            "symbol": source.owner,
+            "basis": "This feed is published by " + source.owner + " itself, so each item concerns that company.",
+            "reference": "publisher-entity-mapping-v1"}
+        if source.owner not in result["symbols"]:
+            result["symbols"] = sorted(set(result["symbols"]) | {source.owner})
+    exposure = topic_exposure(record["headline"] + "\n" + record["summary"], watchlist, named)
+    if exposure:
+        result["topic_exposure"] = exposure
+    result["topics"] = events.topics(record)
     if not symbols and result.get("context", {}).get("topic") in {"rates_inflation", "household_survey", "treasury_bills", "energy_shipping"}:
         result["scope"] = "MARKET_WIDE"
     return result
@@ -531,12 +557,18 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
     statuses, alerts, raw_ids = [], [], []
     for source_id in config["source_ids"]:
         source = SOURCES[source_id]
-        last = previous["sources"].get(source_id, {}).get("last_success_at")
+        record = previous["sources"].get(source_id, {})
+        last = record.get("last_success_at")
+        failures = record.get("consecutive_failures", 0)
         status = {"id": source_id, "name": source.name, "source_type": source.kind, "status": "FAILED", "attempted_at": captured,
                   "last_success_at": last, "records_scanned": None, "matched_records": 0, "omitted_records": 0,
-                  "reason": None, "coverage": "Latest public feed/preview only; not a complete historical or market-wide scan."}
+                  "reason": None, "transport": "NOT_FETCHED", "parse_status": "NOT_ATTEMPTED",
+                  "consecutive_failures": failures, "window_limited": True, "window_note": source.window_limited,
+                  "oldest_publication": None, "newest_publication": None, "coverage_gap": None,
+                  "coverage": "Latest public feed/preview only; not a complete historical or market-wide scan."}
         try:
             payload = fetcher(source)
+            status["transport"] = "FETCHED"
             raw_id = digest({"source": source_id, "payload_hex": payload.hex()})
             raw_ids.append(raw_id)
             suffix = ".html" if source.parser == "telegram" else ".xml"
@@ -544,12 +576,13 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
             atomic_write(raw_path, payload)
             status["raw_capture"] = str(raw_path.relative_to(root))
             records = parse_telegram(payload) if source.parser == "telegram" else parse_rss(payload)
+            status["parse_status"] = "PARSED"
             status["records_scanned"] = len(records)
             reasons = {}
             source_alerts = []
-            for record in records:
-                omission = record.get("invalid")
-                published = timestamp(record["published_at"]) if record.get("published_at") else None
+            for record_ in records:
+                omission = record_.get("invalid")
+                published = timestamp(record_["published_at"]) if record_.get("published_at") else None
                 if published and published > now + timedelta(minutes=5):
                     omission = "FUTURE_SOURCE_TIMESTAMP"
                 elif published and published < start:
@@ -557,28 +590,44 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
                 if omission:
                     reasons[omission] = reasons.get(omission, 0) + 1
                     continue
-                alert = normalize(record, source, captured, config["watchlist"], observations)
+                alert = normalize(record_, source, captured, config["watchlist"], observations)
                 source_alerts.append(alert)
             status.update(status="OK", last_success_at=captured, matched_records=len(source_alerts),
-                          omitted_records=sum(reasons.values()), omission_reasons=reasons)
+                          omitted_records=sum(reasons.values()), omission_reasons=reasons, consecutive_failures=0)
             status["oldest_publication"] = min((r["published_at"] for r in records if r.get("published_at")), default=None)
             status["newest_publication"] = max((r["published_at"] for r in records if r.get("published_at")), default=None)
+            if last and not source_alerts:
+                # A reachable feed with nothing in the window is healthy silence, not a broken source.
+                status["coverage"] = ("Feed fetched and parsed, but no item carries a publication time inside the requested "
+                                      "%d-hour window; newest item seen is %s. This is not evidence of a source failure."
+                                      % (config["lookback_hours"], status["newest_publication"] or "unknown"))
+            if last and timestamp(last) < now - timedelta(hours=config["lookback_hours"]):
+                status["coverage_gap"] = ("No successful fetch between %s and %s. Because %s any release published only in that "
+                                          "period and already rotated off the feed cannot be recovered here."
+                                          % (last, captured, source.window_limited.lower()))
             alerts.extend(source_alerts)
         except OriginDenied as error:
-            status.update(status="DENIED_BY_ORIGIN", reason=str(error),
+            status.update(status="DENIED_BY_ORIGIN", reason=str(error), parse_status="NOT_ATTEMPTED",
+                          consecutive_failures=failures + 1,
                           denial_detail="The publisher's edge policy returned HTTP %d naming %s for this network; "
                                         "one attempt, no retry, no header or route substitution." % (error.code, error.marker))
         except (OSError, ValueError, ET.ParseError) as error:
             status["reason"] = error_code(error)
+            status["parse_status"] = "PARSE_FAILED" if status["transport"] == "FETCHED" else "NOT_ATTEMPTED"
+            status["consecutive_failures"] = failures + 1
         statuses.append(status)
     for key, reason in DISABLED.items():
-        statuses.append({"id": key, "name": key, "status": "DISABLED", "reason": reason, "records_scanned": None, "last_success_at": None})
+        statuses.append({"id": key, "name": key, "status": "DISABLED", "reason": reason, "records_scanned": None,
+                         "last_success_at": None, "consecutive_failures": 0, "window_limited": None,
+                         "coverage_gap": "Source is not fetched at all, so its coverage is entirely absent rather than partial."})
     for key, source in SOURCES.items():
         if key not in config["source_ids"]:
             last = previous["sources"].get(key, {})
             statuses.append({"id": key, "name": source.name, "source_type": source.kind, "status": "DISABLED",
                              "reason": config.get("disabled_source_reasons", {}).get(key, "Disabled in owner configuration."),
                              "records_scanned": None, "last_success_at": last.get("last_success_at"),
+                             "consecutive_failures": 0, "window_limited": True, "window_note": source.window_limited,
+                             "coverage_gap": "Source is not fetched, so its coverage is entirely absent rather than partial.",
                              "attempted_at": last.get("attempted_at")})
     active = [s for s in statuses if s["status"] not in NON_FAILING_SOURCE_STATES]
     ok = sum(s["status"] == "OK" for s in active)
@@ -595,7 +644,9 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
             "limitations": ["Public feeds and preview pages are bounded samples, not continuous complete wire access.",
                             "Primary provenance confirms the fetched publisher endpoint, not a price effect or independent corroboration.",
                             "Classification uses directional-events-v2: an explicit event phrase plus a named watchlist company, or a named policy action when no company is in the headline. Negation, hedging and question headlines remain UNKNOWN.",
-                            "Ticker pills come from watchlist symbols and the company alias dictionary; topic-derived tickers are recorded as inference in selection.ticker_basis, not as headline mentions.",
+                            "Ticker pills come only from watchlist names printed in the captured text or from a company's own published feed (selection.publisher_entity). Topic-derived exposure stays in topic_exposure with its explanation and never becomes a ticker.",
+                            "Events are grouped conservatively: articles join one event only when the same actor, the same kind of development and close wording all agree, so uncertain matches stay separate cards rather than one merged claim.",
+                            "Repeated reporting is counted as article mentions, never as independent confirmation of a claim.",
                             "Credibility tiers describe the publisher channel (WIRE, AGGREGATOR, RUMOR), not whether a claim was fact-checked or independently confirmed.",
                             "Selection: market-study promotions last, direct headline symbols or known market-wide scope first, reported news before commentary, then publication recency, primary provenance and stable story ID.",
                             "News and social selection prefer distinct company/topic groups before filling remaining slots; this is display diversity, not proof of duplicate origins.",
@@ -606,6 +657,10 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
     count = sum(len(group) for group in select_alerts(feed, config["limits"]).values())
     feed["counts"].update(displayed_stories=count, omitted_stories=len(unique) - count)
     feed = assess_freshness(feed, now, config["max_feed_age_minutes"])
+    history_path = root / "state" / "events.json"
+    history = read_json(history_path) if history_path.exists() else {}
+    feed["events"], history_block = events.build(feed, config, history, now)
+    write_json(history_path, history_block)
     validate_feed(feed)
     write_json(root / "data" / "catalyst_feed.json", feed)
     write_json(state_path, {"sources": {s["id"]: s for s in statuses}, "observations": observations})

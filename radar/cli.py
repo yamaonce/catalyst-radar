@@ -32,7 +32,8 @@ def load_config(root: Path) -> dict:
     for key, maximum in (("lookback_hours", 168), ("max_feed_age_minutes", 1440)):
         if type(config.get(key)) is not int or not 1 <= config[key] <= maximum:
             raise FeedError("INVALID_AGE_POLICY")
-    if not isinstance(config.get("limits"), dict) or set(config["limits"]) != {"positive", "negative", "other", "social"}:
+    limits = config.get("limits")
+    if not isinstance(limits, dict) or not {"positive", "negative", "other", "social"} <= set(limits) or set(limits) - {"positive", "negative", "other", "social", "events", "background"}:
         raise FeedError("INVALID_SECTION_LIMITS")
     if any(type(n) is not int or not 1 <= n <= 100 for n in config["limits"].values()):
         raise FeedError("INVALID_SECTION_LIMITS")
@@ -43,6 +44,9 @@ def load_config(root: Path) -> dict:
         raise FeedError("INVALID_RENDER_ENGINE")
     if any(type(render[key]) is not int for key in render if key != "engine"):
         raise FeedError("INVALID_RENDER_CONFIGURATION")
+    events_config = config.get("events", {})
+    if not isinstance(events_config, dict) or set(events_config) - {"max_cards", "background_cards", "group_min_overlap", "group_corroborated_overlap", "group_strict_overlap", "group_max_hours", "history_days", "windows_minutes"}:
+        raise FeedError("INVALID_EVENTS_CONFIGURATION")
     return config
 
 
@@ -76,6 +80,13 @@ def run_pipeline(root: Path, *, harvest: bool, send: bool = False, include_repor
                 raise FeedError("FUTURE_BRIEFING_TIMESTAMP")
             assessment = as_of or datetime.now(timezone.utc)
             feed = assess_freshness(feed, assessment, config["max_feed_age_minutes"])
+            if "events" not in feed:
+                from .events import build
+                history_path = root / "state" / "events.json"
+                history = read_json(history_path) if history_path.exists() else {}
+                feed["events"], history_block = build(feed, config, history, assessment)
+                if harvest and not feed["is_fixture"]:
+                    write_json(history_path, history_block)
             selected = sum(len(items) for items in select_alerts(feed, config["limits"]).values())
             feed["counts"].update(displayed_stories=selected, omitted_stories=len(feed["alerts"]) - selected)
             validate_feed(feed)
@@ -153,7 +164,7 @@ def main(argv=None) -> int:
             command.add_argument("--feed", type=Path)
             command.add_argument("--briefing", type=Path, help="Explicit Qoder synthesis bound to this exact capture; never loaded automatically")
             command.add_argument("--as-of", help="Explicit ISO assessment time for reproducible rendering; publisher still checks the actual clock")
-    for name in ("collect", "briefing-input", "validate", "doctor", "sources", "telegram-check", "setup-telegram", "schedule"):
+    for name in ("collect", "briefing-input", "validate", "doctor", "sources", "events", "telegram-check", "setup-telegram", "schedule"):
         commands.add_parser(name)
     loop = commands.add_parser("loop", help="Bounded foreground loop, not an installed background schedule")
     loop.add_argument("--interval-minutes", type=int, default=30)
@@ -211,6 +222,16 @@ def main(argv=None) -> int:
             print("VALIDATED " + feed["feed_id"])
         elif args.command == "sources":
             print(json.dumps(read_json(root / "data" / "source_status.json"), indent=2))
+        elif args.command == "events":
+            block = validate_feed(read_json(root / "data" / "catalyst_feed.json")).get("events") or {}
+            print(json.dumps({"reference": block.get("reference"), "summary_line": block.get("summary_line"),
+                              "counts": block.get("counts"),
+                              "events": [{"event_id": event.get("event_id"), "headline": event.get("headline"),
+                                          "display_state": event.get("display_state"), "update_status": event.get("update_status"),
+                                          "evidence_status": event.get("evidence_status"), "relationship": event.get("relationship"),
+                                          "article_count": event.get("article_count"), "age_minutes": event.get("age_minutes"),
+                                          "symbols": event.get("symbols"), "indirect_symbols": event.get("indirect_symbols"),
+                                          "what_changed": event.get("what_changed")} for event in block.get("events", [])]}, indent=2))
         elif args.command == "doctor":
             from .web import browser_path
             config = load_config(root)

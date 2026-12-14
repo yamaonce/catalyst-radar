@@ -57,11 +57,11 @@
     "manual_ingestion"
   ],
   "disabled_source_reasons": {
-    "bea": "Disabled after 2026-12-07 live check: HTTP 406; no access bypass attempted.",
-    "telegram_walter": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown.",
-    "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown.",
-    "google_blog": "Disabled after the 2026-12-13 access probe: HTTP 200 but the body is an HTML page rather than a feed, so 0 records parse; no Alphabet feed coverage is claimed.",
-    "coinbase_blog": "Disabled after the 2026-12-13 access probe: the feed URL redirects to an HTML blog page, so 0 records parse; no access bypass attempted."
+    "bea": "Disabled after 2026-12-07 live check: HTTP 406; no access bypass attempted. Re-probed with one request and still HTTP 406.",
+    "telegram_walter": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown. Re-probed with one request: HTTP 200 HTML, still no public message records.",
+    "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown. Re-probed with one request: HTTP 200 HTML, still no public message records.",
+    "google_blog": "Disabled after the 2026-12-13 access probe: HTTP 200 but the body is an HTML page rather than a feed, so 0 records parse; no Alphabet feed coverage is claimed. Re-probed with one request: still HTML answering as a feed URL, 0 records parse.",
+    "coinbase_blog": "Disabled after the 2026-12-13 access probe: the feed URL redirects to an HTML blog page, so 0 records parse; no access bypass attempted. Re-probed with one request: still HTML, 0 records parse."
   },
   "lookback_hours": 48,
   "max_feed_age_minutes": 90,

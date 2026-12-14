@@ -140,13 +140,16 @@ DISABLED = {
                     "'Page Not Available' notice; the halts/resumptions page has been removed and no replacement public endpoint was "
                     "verified, so no trading-halt coverage is claimed and no alternate route is probed.",
     "eia": "Disabled: measured 2026-12-14, the EIA Today in Energy feed returned HTTP 406 and the press-room feed returned HTTP 404. "
-           "The EIA open-data API requires a free registered key, which stays an optional owner configuration; no energy coverage is claimed.",
+           "The exact probed URLs were never persisted, so the 2026-12-14 re-probe could not reproduce the same evidence and EIA was "
+           "left disabled rather than re-tested against an invented endpoint. The EIA open-data API requires a free registered key, "
+           "which stays an optional owner configuration; no energy coverage is claimed.",
     "amd_ir": "Disabled: measured 2026-12-14, https://ir.amd.com/rss/news_rss.aspx returned HTTP 404; AMD coverage comes from its SEC "
               "EDGAR filings (edgar_amd) instead, and no invented IR feed URL is registered.",
-    "tsmc_pr": "Disabled: measured 2026-12-14, https://pr.tsmc.com/english/rss returned HTTP 403 behind a Cloudflare challenge page. "
-               "That is an access control and is not bypassed; TSMC coverage comes from edgar_tsm (Form 6-K) instead.",
-    "avgo_ir": "Disabled: measured 2026-12-14, https://investors.broadcom.com/rss/news returned HTTP 403 (Access Denied); Broadcom "
-               "coverage comes from edgar_avgo instead.",
+    "tsmc_pr": "Disabled: https://pr.tsmc.com/english/rss returned HTTP 403 behind a Cloudflare challenge page on the 2026-12-14 "
+               "first probe and HTTP 404 on the same-day re-probe. Neither is an open feed and no challenge is bypassed; TSMC "
+               "coverage comes from edgar_tsm (Form 6-K) instead.",
+    "avgo_ir": "Disabled: https://investors.broadcom.com/rss/news returned HTTP 403 (Access Denied) on the 2026-12-14 first probe "
+               "and HTTP 404 on the same-day re-probe; Broadcom coverage comes from edgar_avgo instead.",
 }
 ALIASES = {
     "NVDA": ("nvidia",), "TSLA": ("tesla",), "AAPL": ("apple",), "MSFT": ("microsoft",),

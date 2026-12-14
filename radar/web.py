@@ -50,6 +50,8 @@ body { margin: 0; width: 540px; background: #060D1F; color: #F8FAFC;
   color: #FBBF24; font-size: 11px; font-weight: 700; letter-spacing: .1em; }
 .summary { margin-top: 18px; }
 .summary-line { font-size: 16px; font-weight: 800; line-height: 1.3; color: #F8FAFC; }
+.summary-dir { margin-top: 7px; font-size: 11px; font-weight: 700; letter-spacing: .04em; color: #A8B6CE; }
+.summary-dir b { font-weight: 800; }
 .split { margin-top: 18px; }
 .split-head { display: flex; justify-content: space-between; align-items: baseline;
   font-size: 11px; font-weight: 700; letter-spacing: .12em; }
@@ -140,11 +142,28 @@ def _card_html(card: dict) -> str:
     return "".join(parts)
 
 
+DIRECTION_COLOR = {"positive": "#34D399", "negative": "#FB7185", "mixed": "#A78BFA", "neutral": "#A8B6CE"}
+
+
+def _direction_html(meta: dict) -> str:
+    """The header's one-line bullish/bearish read, with only the verdict word coloured."""
+
+    direction = meta.get("direction") or {}
+    text, verdict = direction.get("text"), direction.get("verdict")
+    if not text or not verdict or verdict not in text:
+        return ""
+    head, _, remainder = text.partition(verdict)
+    colour = DIRECTION_COLOR.get(direction.get("balance"), "#A8B6CE")
+    return ('<div class="summary-dir">' + escape(head) + '<b style="color:' + colour + '">'
+            + escape(verdict) + "</b>" + escape(remainder) + "</div>")
+
+
 def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH, slim: bool = False) -> str:
     if slim:
         head = ""
     elif meta.get("summary_line"):
-        head = ('<section class="summary"><div class="summary-line">' + escape(meta["summary_line"]) + "</div></section>")
+        head = ('<section class="summary"><div class="summary-line">' + escape(meta["summary_line"]) + "</div>"
+                + _direction_html(meta) + "</section>")
     else:
         up, down, denominator = meta["up"], meta["down"], meta["denominator"]
         segments = ['<i style="flex:' + str(up) + ';background:#10B981"></i>',
@@ -155,7 +174,8 @@ def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH, slim: 
                  + ("".join(segments) if denominator else '<i style="flex:1;background:#16294F"></i>') + "</div>")
         head = ('<section class="split"><div class="split-head">'
                 + '<span style="color:#34D399">' + str(up) + " BULLISH ▲</span>"
-                + '<span style="color:#FB7185">' + str(down) + " BEARISH ▼</span></div>" + track + "</section>")
+                + '<span style="color:#FB7185">' + str(down) + " BEARISH ▼</span></div>" + track
+                + _direction_html(meta) + "</section>")
     fixture = '<div class="fixture">' + escape(model.FIXTURE_LABEL) + "</div>" if meta.get("is_fixture") else ""
     notes = "" if slim else "".join('<div class="note">' + escape(note) + "</div>" for note in meta.get("notes", []))
     stamp = "".join("<div>" + escape(line) + "</div>" for line in meta["stamp"])

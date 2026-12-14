@@ -611,6 +611,13 @@ def _header_blocks(layout, feed, segments, notes, first):
         blocks.append({"block": block, "label": "tally", "x": x, "y": y})
         x += block.boxes[0][2] - block.boxes[0][0]
     y += 38
+    marks = _card_marks(layout.fonts)
+    read = model.direction_read(feed, marks["POSITIVE"][0], marks["NEGATIVE"][0])
+    color = {"positive": "positive", "negative": "negative", "mixed": "accent"}.get(read["balance"], "secondary")
+    block = layout.text(read["text"], INNER_WIDTH, 22, "bold", color)
+    blocks.append({"block": block, "label": "direction", "x": MARGIN, "y": y, "counts": read["counts"],
+                   "verdict": read["verdict"], "balance": read["balance"]})
+    y += block.height + 12
     for note in notes:
         block = layout.text(note, INNER_WIDTH, 24, "bold", "social", 2)
         blocks.append({"block": block, "label": "warning", "x": MARGIN, "y": y})
@@ -765,7 +772,9 @@ def _time_inventory(value, path="feed"):
 
 
 def _report(feed, selected, mix, fonts, limits, displayed, omitted):
-    parts = ["# Market Catalyst Radar\n", "Information only. No recommendations, orders, price targets or probability forecast.\n"]
+    parts = ["# Market Catalyst Radar\n", "Information only. No recommendations, orders, price targets or probability forecast.\n",
+             model.direction_read(feed)["text"] + "\n",
+             "The verdict counts only stories a classification rule matched; it is not a forecast and not market-wide sentiment.\n"]
     if feed["is_fixture"]:
         parts.append(f"**{model.FIXTURE_LABEL}**\n")
     if "briefing" in feed:
@@ -1125,6 +1134,7 @@ def _web_meta(feed: dict, mix: dict, cards: list[dict], dropped: list[dict]) -> 
     footer.append("Full archive: catalyst_brief.md")
     return {"is_fixture": feed["is_fixture"], "up": mix["positive"], "down": mix["negative"], "denominator": denominator,
             "summary_line": (feed.get("events") or {}).get("summary_line"),
+            "direction": model.direction_read(feed),
             "notes": _header_notes(feed),
             "stamp": [_time(feed["generated_at"], model.SGT) + " SGT", _time(feed["generated_at"]) + " UTC"],
             "footer": footer}

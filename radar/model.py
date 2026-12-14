@@ -67,10 +67,35 @@ def section(alert: dict) -> str:
 
 def story_mix(feed: dict) -> dict:
     counts = dict.fromkeys(("positive", "negative", "social", "other"), 0)
-    for alert in feed["alerts"]:
+    for alert in feed.get("alerts", ()):
         counts[section(alert)] += 1
     counts["directional"] = counts["positive"] + counts["negative"]
     return counts
+
+
+def direction_read(feed: dict, up: str = "▲", down: str = "▼") -> dict:
+    """One plain bullish/bearish line built from the classified story mix.
+
+    The counts say how many captured stories a classification rule matched, never what the
+    market will do. The verdict word describes only that classified subset, so thin coverage
+    stays visible instead of reading as conviction; a zero denominator is unassessed coverage,
+    not a bearish tape. ``up``/``down`` are the font-safe arrow glyphs for the Pillow renderer,
+    which would otherwise print a code-point placeholder.
+    """
+    mix = story_mix(feed)
+    total = mix["positive"] + mix["negative"] + mix["other"]
+    if mix["directional"]:
+        balance = ("positive" if mix["positive"] > mix["negative"]
+                   else "negative" if mix["negative"] > mix["positive"] else "mixed")
+        verdict = {"positive": "BULLISH LEAN", "negative": "BEARISH LEAN", "mixed": "MIXED"}[balance]
+        text = (f"DIRECTION · {verdict} · {mix['positive']} BULLISH {up} · {mix['negative']} BEARISH {down}"
+                f" of {total} non-social stories · {mix['other']} unassessed, mixed or neutral"
+                " · classified story mix, not a forecast")
+    else:
+        balance, verdict = "neutral", "NO CLASSIFIED DIRECTION"
+        text = (f"DIRECTION · {verdict} · 0 BULLISH {up} · 0 BEARISH {down} of {total} non-social stories"
+                " · all unassessed, mixed or neutral · quiet coverage, not a bearish signal")
+    return {"text": text, "verdict": verdict, "balance": balance, "counts": dict(mix)}
 
 
 def briefing_copy(alert: dict) -> dict:

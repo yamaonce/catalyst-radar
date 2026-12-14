@@ -532,6 +532,7 @@ def links_messages(feed: dict, events: list[dict], now, limit: int = 3900) -> li
     Telegram text limit and continue with a labelled header instead of truncating anything away.
     """
     header = ("Market Catalyst Radar — sources for the cards above\n"
+              + model.direction_read(feed)["text"] + "\n"
               "Information only, not investment advice. Each link is the captured publisher page.")
     if not events:
         return []

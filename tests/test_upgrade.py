@@ -10,10 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from radar import briefing, content, events, extract, ingest, market, model, sources
+from radar import briefing, content, events, extract, ingest, market, model, render, sources, web
 from tests.test_briefing import synthesis
 from tests.test_events import NOW, STAMP, build, named, story
-from tests.test_render import LABEL, fixture
+from tests.test_render import LABEL, fixture, visible_text
 
 
 def edgar_payload() -> bytes:
@@ -314,6 +314,59 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(rows[blocked]["last_status"], "DISABLED")
             self.assertTrue(rows[blocked]["last_reason"])
         self.assertNotIn("sec_edgar", rows)
+
+
+class DirectionReadTests(unittest.TestCase):
+    def alerts(self, *impacts, social=0):
+        rows = [{"source_type": "NEWS", "provenance": "NEWS_REPORT", "potential_impact": value} for value in impacts]
+        rows += [{"source_type": "SOCIAL", "provenance": "SOCIAL_RUMOUR", "potential_impact": "POSITIVE"}] * social
+        return {"alerts": rows}
+
+    def test_the_verdict_names_the_leading_side_and_keeps_the_denominator_visible(self):
+        read = model.direction_read(self.alerts("NEGATIVE", "NEGATIVE", "POSITIVE", "UNKNOWN"))
+        self.assertEqual((read["verdict"], read["balance"]), ("BEARISH LEAN", "negative"))
+        self.assertIn("2 BEARISH", read["text"])
+        self.assertIn("1 BULLISH", read["text"])
+        self.assertIn("1 unassessed", read["text"])
+        self.assertIn("not a forecast", read["text"])
+        self.assertEqual(model.direction_read(self.alerts("POSITIVE", "NEGATIVE"))["verdict"], "MIXED")
+        self.assertEqual(model.direction_read(self.alerts("POSITIVE", "UNKNOWN"))["verdict"], "BULLISH LEAN")
+
+    def test_a_quiet_scan_is_not_reported_as_bearish(self):
+        read = model.direction_read(self.alerts("UNKNOWN", "MIXED", "NEUTRAL", social=2))
+        self.assertEqual(read["verdict"], "NO CLASSIFIED DIRECTION")
+        self.assertEqual(read["balance"], "neutral")
+        self.assertIn("not a bearish signal", read["text"])
+        self.assertIn("3 non-social stories", read["text"])
+
+    def test_the_header_line_reaches_the_sheet_and_the_links_message(self):
+        feed = self.alerts("NEGATIVE", "NEGATIVE", "POSITIVE")
+        direction = model.direction_read(feed)
+        meta = {"is_fixture": False, "up": 1, "down": 2, "denominator": 3, "summary_line": "3 new events",
+                "notes": [], "stamp": ["14 Dec 2026 12:00 SGT"], "footer": ["INFORMATION ONLY"], "direction": direction}
+        markup = web.sheet_html([], meta)
+        self.assertIn("BEARISH LEAN", markup)
+        self.assertIn('color:#FB7185', markup)
+        self.assertIn("3 new events", markup)
+        joined = "\n".join(events.links_messages(feed, [link_event("eeeeeeee5555")], NOW))
+        self.assertIn("DIRECTION · BEARISH LEAN", joined)
+
+    def test_a_hostile_verdict_cannot_reach_the_markup(self):
+        hostile = {"text": "DIRECTION · <b>x</b> · 2 BEARISH ▼", "verdict": "<b>x</b>", "balance": "negative",
+                   "counts": {"positive": 0, "negative": 2, "other": 1}}
+        markup = web.sheet_html([], {"is_fixture": False, "up": 0, "down": 2, "denominator": 2,
+                                     "summary_line": "3 new events", "notes": [], "stamp": [""],
+                                     "footer": [""], "direction": hostile})
+        self.assertNotIn("<script>", markup)
+        self.assertIn("&lt;b&gt;x&lt;/b&gt;", markup)
+
+    def test_the_pillow_header_carries_the_same_read(self):
+        feed = fixture(3)
+        feed["briefing"] = synthesis(feed, (0, 1))
+        result = render.render_feed(feed, Path(self.enterContext(tempfile.TemporaryDirectory())),
+                                    render_options={"engine": "pillow"})
+        self.assertIn("DIRECTION · MIXED", visible_text(result))
+        self.assertIn("BEARISH", Path(result["report_path"]).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

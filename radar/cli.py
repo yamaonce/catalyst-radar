@@ -47,6 +47,14 @@ def load_config(root: Path) -> dict:
     events_config = config.get("events", {})
     if not isinstance(events_config, dict) or set(events_config) - {"max_cards", "background_cards", "group_min_overlap", "group_corroborated_overlap", "group_strict_overlap", "group_max_hours", "history_days", "windows_minutes"}:
         raise FeedError("INVALID_EVENTS_CONFIGURATION")
+    content_config = config.get("content", {})
+    if not isinstance(content_config, dict) or set(content_config) - {"enabled", "max_stories", "timeout_seconds", "full_text_chars", "preview_chars"}:
+        raise FeedError("INVALID_CONTENT_CONFIGURATION")
+    if any(type(value) is not int or value < 1 for key, value in content_config.items() if key != "enabled"):
+        raise FeedError("INVALID_CONTENT_CONFIGURATION")
+    market_config = config.get("market_context", {})
+    if not isinstance(market_config, dict) or set(market_config) - {"enabled", "provider", "assets"}:
+        raise FeedError("INVALID_MARKET_CONTEXT_CONFIGURATION")
     return config
 
 
@@ -173,6 +181,13 @@ def main(argv=None) -> int:
     loop.add_argument("--include-report", action="store_true")
     notify = commands.add_parser("notify", help="One fixed-wording status alert for an owner-side check; never market content")
     notify.add_argument("--reason", required=True, help="Uppercase reason code such as WATCHDOG_NO_RUN_TODAY")
+    ingest = commands.add_parser("ingest", help="Store owner-submitted text, a link or a PDF for the next collection; no mailbox integration")
+    ingest.add_argument("--title", required=True, help="Short factual title for the submitted material")
+    ingest.add_argument("--text", help="Pasted article or statement text")
+    ingest.add_argument("--url", help="Submitted https article link; text is fetched at the next collection")
+    ingest.add_argument("--pdf", type=Path, help="Local PDF to store; text extraction is unavailable in this runtime")
+    ingest.add_argument("--publisher", help="Who published the material, when known")
+    ingest.add_argument("--published", help="Known publication time as aware ISO; leave unset when unknown")
     watchdog = commands.add_parser("watchdog", help="Decide from a cloud-run evidence summary whether today's briefing arrived")
     watchdog.add_argument("--evidence", type=Path, required=True, help="JSON written by the owner-side automation turn; never fetched from the network")
     watchdog.add_argument("--no-alert", action="store_true", help="Archive and report without touching the messaging channel")
@@ -195,6 +210,12 @@ def main(argv=None) -> int:
             # A clean run whose receipt this environment cannot read is not a silent day: the
             # publishing run posts its own failure notice, so this stays a warning, not an alert.
             return 2 if result["verdict"] == "RUN_COMPLETED_UNVERIFIED" else 3
+        if args.command == "ingest":
+            from .ingest import submit
+            result = submit(root, title=args.title, text=args.text, url=args.url, pdf=args.pdf,
+                            publisher=args.publisher, published=args.published)
+            print(json.dumps(result, indent=2))
+            return 0
         if args.command in {"run", "render"}:
             path = getattr(args, "feed", None)
             if path and not path.is_absolute():
@@ -221,7 +242,10 @@ def main(argv=None) -> int:
             feed = validate_feed(read_json(root / "data" / "catalyst_feed.json"))
             print("VALIDATED " + feed["feed_id"])
         elif args.command == "sources":
-            print(json.dumps(read_json(root / "data" / "source_status.json"), indent=2))
+            from .sources import registry
+            status_path = root / "data" / "source_status.json"
+            status = read_json(status_path) if status_path.exists() else None
+            print(json.dumps(registry(root, status), indent=2))
         elif args.command == "events":
             block = validate_feed(read_json(root / "data" / "catalyst_feed.json")).get("events") or {}
             print(json.dumps({"reference": block.get("reference"), "summary_line": block.get("summary_line"),

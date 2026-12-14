@@ -39,7 +39,21 @@
     "amazon_news",
     "meta_newsroom",
     "telegram_financialjuice",
-    "telegram_watcherguru"
+    "telegram_watcherguru",
+    "msft_news",
+    "eth_blog",
+    "edgar_nvda",
+    "edgar_tsla",
+    "edgar_aapl",
+    "edgar_msft",
+    "edgar_amzn",
+    "edgar_meta",
+    "edgar_amd",
+    "edgar_googl",
+    "edgar_avgo",
+    "edgar_tsm",
+    "edgar_coin",
+    "manual_ingestion"
   ],
   "disabled_source_reasons": {
     "bea": "Disabled after 2026-12-07 live check: HTTP 406; no access bypass attempted.",
@@ -91,5 +105,20 @@
       "BACKGROUND": 2880
     },
     "group_corroborated_overlap": 0.34
+  },
+  "content": {
+    "enabled": true,
+    "max_stories": 20,
+    "timeout_seconds": 10,
+    "full_text_chars": 1200,
+    "preview_chars": 300
+  },
+  "market_context": {
+    "enabled": true,
+    "provider": "coingecko",
+    "assets": {
+      "BTC": "bitcoin",
+      "ETH": "ethereum"
+    }
   }
 }

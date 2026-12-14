@@ -1,6 +1,15 @@
 from __future__ import annotations
 
+import re
+
 from . import model
+
+# Authored text may not assert market causation the capture does not support: a price move
+# after news, unstaking, or a wallet transfer is not evidence of selling or of cause.
+CAUSATION = (r"\b(?:caused|causes|causing|drove|drives|driving|sparked|sparking|triggered|triggering|led to|leads to"
+             r"|forcing|forces|forced|will (?:be )?(?:sold|dumped)|means selling|translates? (?:in)?to (?:selling|buying))\b")
+CAUSATION_HEDGE = (r"\b(?:not|no|never|unknown|unclear|whether|may|might|could|cannot|can't|doesn't|does not|didn't"
+                   r"|did not|isn't|won't|unconfirmed|if)\b|\?")
 
 
 def evidence_id(feed):
@@ -55,6 +64,9 @@ def validate(briefing, feed):
         require(isinstance(value, str) and bool(value.strip()) and len(value) <= maximum * 24
                 and len(value.split()) <= maximum, "BRIEFING_TEXT_LIMIT")
         require(not any(ord(char) < 32 for char in value), "BRIEFING_CONTROL_CHARACTER")
+        for sentence in re.split(r"(?<=[.!?])\s+", value):
+            require(not re.search(CAUSATION, sentence, re.I) or re.search(CAUSATION_HEDGE, sentence, re.I),
+                    "UNSUPPORTED_CAUSATION_CLAIM")
         return len(value.split())
 
     for item in items:

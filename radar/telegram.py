@@ -363,7 +363,11 @@ def _load_state(path):
             for batch in destination["batches"]:
                 if batch["status"] not in _RECEIPT_STATES | {"PARTIAL"} or not isinstance(batch["pages"], list) or not batch["pages"]:
                     raise ValueError
-                receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else []) + ([batch["links"]] if batch.get("links") else [])
+                if isinstance(batch.get("links"), dict):
+                    batch["links"] = [batch["links"]]  # single-message batches from before event-boundary splitting
+                if batch.get("links") is not None and not isinstance(batch["links"], list):
+                    raise ValueError
+                receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else []) + list(batch.get("links") or [])
                 for receipt in receipts:
                     if receipt["status"] not in _RECEIPT_STATES or not _HASH.fullmatch(receipt["sha256"]):
                         raise ValueError
@@ -391,7 +395,9 @@ def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope
     for batch in destination["batches"]:
         if batch["status"] == "SENT":
             continue
-        receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else []) + ([batch["links"]] if batch.get("links") else [])
+        if isinstance(batch.get("links"), dict):
+            batch["links"] = [batch["links"]]
+        receipts = batch["pages"] + ([batch["report"]] if batch.get("report") else []) + list(batch.get("links") or [])
         uncertain = any(r["status"] in {"PENDING", "DELIVERY_UNKNOWN"} for r in receipts)
         if uncertain:
             for receipt in receipts:
@@ -418,11 +424,14 @@ def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope
         batch["report"] = {"sha256": _sha(report["data"]), "status": "NOT_ATTEMPTED", "attempts": 0}
         jobs.append((batch["report"], report))
     if (feed.get("events") or {}).get("events"):
-        # An image cannot carry a clickable link, so the same events go out as one text message.
-        from .events import links_message
-        links = links_message(feed, feed["events"]["events"], _now())
-        batch["links"] = {"sha256": _sha(links.encode("utf-8")), "status": "NOT_ATTEMPTED", "attempts": 0}
-        jobs.append((batch["links"], {"field": "text", "data": links}))
+        # An image cannot carry a clickable link, so the same events go out as text messages
+        # split at event boundaries against one report timestamp shared with the images.
+        from .events import display_events, links_messages
+        reference = model.timestamp((feed.get("freshness") or {}).get("assessed_at") or feed["generated_at"])
+        # Exactly the carded events, so the text links and the image cards cannot drift apart.
+        parts = links_messages(feed, display_events(feed), reference)
+        batch["links"] = [{"sha256": _sha(part.encode("utf-8")), "status": "NOT_ATTEMPTED", "attempts": 0} for part in parts]
+        jobs.extend(zip(batch["links"], [{"field": "text", "data": part} for part in parts]))
     destination["batches"].append(batch)
     attempted_upload = False
     try:

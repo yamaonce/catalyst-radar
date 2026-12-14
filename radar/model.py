@@ -242,6 +242,12 @@ def validate_events(block: dict, feed: dict) -> dict:
             if source.get("published_at") is not None:
                 timestamp(source["published_at"])
         _require(isinstance(event.get("kept_separate"), list), "EVENT_SEPARATIONS_REQUIRED")
+        if "newly_discovered" in event:
+            _require(type(event["newly_discovered"]) is bool, "INVALID_EVENT_DISCOVERY_FLAG")
+            if event["newly_discovered"]:
+                _require(isinstance(event.get("discovery_note"), str) and bool(event["discovery_note"].strip()), "EVENT_DISCOVERY_NOTE_REQUIRED")
+        if "content_type" in event:
+            _require(isinstance(event["content_type"], str) and bool(event["content_type"].strip()), "INVALID_EVENT_CONTENT_TYPE")
         for field in ("published_at", "earliest_published_at", "event_time"):
             if event.get(field) is not None:
                 timestamp(event[field])
@@ -347,6 +353,30 @@ def validate_feed(feed: dict) -> dict:
             _require(isinstance(credibility, dict) and credibility.get("tier") in CREDIBILITY_TIERS
                      and isinstance(credibility.get("reference"), str) and bool(credibility["reference"].strip())
                      and isinstance(credibility.get("basis"), str) and bool(credibility["basis"].strip()), "INVALID_CREDIBILITY_TIER")
+        content = alert.get("content")
+        if content is not None:
+            _require(isinstance(content, dict) and content.get("access_level") in {"FULL_TEXT", "PREVIEW_ONLY", "HEADLINE_ONLY", "FAILED"}, "INVALID_CONTENT_ACCESS_LEVEL")
+            if content.get("retrieved_at") is not None:
+                timestamp(content["retrieved_at"])
+            _require(content.get("canonical_url") is None or (safe_url(content["canonical_url"]) and str(content["canonical_url"]).startswith("https://")), "INVALID_CANONICAL_URL")
+            for field in ("reason", "article_excerpt", "publisher_hint", "reference"):
+                _require(content.get(field) is None or isinstance(content[field], str), "INVALID_CONTENT_FIELD_" + field.upper())
+        extraction = alert.get("extraction")
+        if extraction is not None:
+            _require(isinstance(extraction, dict) and isinstance(extraction.get("content_type"), str) and bool(extraction["content_type"].strip()), "INVALID_EXTRACTION_TYPE")
+            _require(isinstance(extraction.get("content_type_basis"), str) and bool(extraction["content_type_basis"].strip()), "EXTRACTION_BASIS_REQUIRED")
+            facts = extraction.get("facts")
+            _require(isinstance(facts, list), "EXTRACTION_FACTS_REQUIRED")
+            pool = "\n".join(filter(None, (alert["headline"], alert["summary"], alert["full_text"], (content or {}).get("article_excerpt"))))
+            for fact in facts:
+                _require(isinstance(fact, dict) and isinstance(fact.get("field"), str) and bool(fact["field"].strip())
+                         and isinstance(fact.get("passage"), str) and bool(fact["passage"].strip()) and fact["passage"] in pool
+                         and (fact.get("value") is None or isinstance(fact["value"], str)), "EXTRACTION_FACT_PASSAGE_NOT_CAPTURED")
+        for field in ("filing_form", "filing_items"):
+            _require(alert.get(field) is None or (isinstance(alert[field], str) and bool(alert[field])), "INVALID_" + field.upper())
+        manual = alert.get("manual_access")
+        if manual is not None:
+            _require(isinstance(manual, dict) and manual.get("kind") in {"TEXT", "URL", "PDF"}, "INVALID_MANUAL_ACCESS")
     counts = feed.get("counts")
     _require(isinstance(counts, dict), "COUNTS_REQUIRED")
     for key in ("raw_records_scanned", "unique_stories", "displayed_stories", "omitted_stories"):
@@ -359,6 +389,23 @@ def validate_feed(feed: dict) -> dict:
         fresh = feed["freshness"]
         _require(isinstance(fresh, dict) and fresh.get("state") in {"CURRENT", "STALE", "UNKNOWN"}, "INVALID_FRESHNESS")
         timestamp(fresh.get("assessed_at"))
+    market = feed.get("market_context")
+    if market is not None:
+        _require(isinstance(market, dict) and market.get("status") in {"OK", "UNAVAILABLE", "DISABLED"}, "INVALID_MARKET_CONTEXT")
+        if market["status"] == "OK":
+            timestamp(market.get("fetched_at"))
+            _require(isinstance(market.get("provider"), str) and bool(market["provider"]), "MARKET_PROVIDER_REQUIRED")
+            _require(isinstance(market.get("instruments"), list), "MARKET_INSTRUMENTS_REQUIRED")
+            for instrument in market["instruments"]:
+                _require(isinstance(instrument, dict) and isinstance(instrument.get("symbol"), str) and bool(instrument["symbol"])
+                         and (instrument.get("price_usd") is None or isinstance(instrument["price_usd"], (int, float)))
+                         and (instrument.get("change_24h_pct") is None or isinstance(instrument["change_24h_pct"], (int, float)))
+                         and (instrument.get("volume_24h_usd") is None or isinstance(instrument["volume_24h_usd"], (int, float))),
+                         "INVALID_MARKET_INSTRUMENT")
+    access = feed.get("content_access")
+    if access is not None:
+        _require(isinstance(access, dict) and isinstance(access.get("levels"), dict)
+                 and all(type(value) is int and value >= 0 for value in access["levels"].values()), "INVALID_CONTENT_ACCESS")
     if "events" in feed:
         validate_events(feed["events"], feed)
     if "briefing" in feed:

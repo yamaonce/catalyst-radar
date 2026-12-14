@@ -841,6 +841,16 @@ def _report(feed, selected, mix, fonts, limits, displayed, omitted):
         ("Qoder selects up to six evidence-linked themes from the captured candidates. Every theme requires an editorial priority, a reason for inclusion, a possible consequence and an evidence checkpoint. LEAD and WATCH rank attention, not price direction, truth or confidence. Structural validation cannot prove that the reasoning is sound or the story is worthwhile; those require editorial review. The image selection contains the original records cited by those themes, rather than applying the default per-section source-card limits. Combining related reports into a theme does not change source records, classifications or deduplication, and does not establish independent confirmation. No calibrated score, materiality estimate or probability is invented.\n" if "briefing" in feed else "Selection uses model.select_alerts. Within each section, model.ranked places market-study promotions last, prefers explicit headline symbols or evidenced market-wide scope, then reported news over commentary, publication time descending (unknown time uses epoch zero), PRIMARY_SOURCE provenance and story_id ascending. Watchlist/market news and social selection prefer distinct company/topic groups before filling remaining slots; this is display diversity, not deduplication. No calibrated score, materiality estimate or probability is invented. Deduplication and update evidence are retained in origin/member records; the renderer does not regroup or reclassify them.\n"),
         "Social/rumour stories appear exclusively in Social mentions, even with a directional interpretation. Selected mixed, neutral and unknown non-social stories appear in Watchlist & market news without forcing a direction; the remainder stay in this report. Classification method and reference are reproduced for each story. Optional context notes explain topic relevance, not a directional forecast. Symbols are explicit source mentions, not asserted causal targets. PRIMARY SOURCE describes provenance, not certainty of a price effect; verification is separate and its references are retained. No social spike or trend is inferred from missing measurements.\n",
         ("Each card below carries a stable B- theme reference and the Card number shown by image order (Card 1 is the first card on the first image). Synthesis evidence maps it to R- source-story references, exact captured quotes, source URLs and publication dates. Complete source text and member captures remain below; no URL is fetched by the renderer.\n" if "briefing" in feed else "Each image card carries a stable R- story reference. Find that reference below for the complete source text, source URL and member captures; no URL is fetched by the renderer.\n"),
+        "## Retrieval access and content types\n",
+        _json([{"story": _story_reference(alert),
+                "access_level": (alert.get("content") or {}).get("access_level"),
+                "access_reason": (alert.get("content") or {}).get("reason"),
+                "canonical_url": (alert.get("content") or {}).get("canonical_url"),
+                "publisher_hint": (alert.get("content") or {}).get("publisher_hint"),
+                "content_type": (alert.get("extraction") or {}).get("content_type"),
+                "content_type_basis": (alert.get("extraction") or {}).get("content_type_basis")}
+               for alert in feed["alerts"] if alert.get("content") or alert.get("extraction")]),
+        "Access level records what was actually retrieved per story; FAILED and HEADLINE_ONLY stories keep exactly what the feed captured and say so. Content type describes the kind of capture, not whether the underlying event is new.\n",
         "## Source statuses and collection evidence\n", _json(feed["collection"]),
         "## Limitations\n", _json(feed.get("limitations", [])),
         "Collection is a bounded sample, not exhaustive market coverage. Unknown counts and unavailable timestamps remain unknown. Capture age is assessed by the caller under the recorded freshness policy; a recent capture does not imply a recent publication. The renderer does not reassess age or substitute a new clock time.\n",
@@ -987,13 +997,20 @@ def _event_fields(event: dict | None, alert: dict, generated) -> dict:
     if happened == _sentences(alert["headline"]):
         happened = None
     articles = event["article_count"]
+    chips = ["ID · " + event["event_id"][:8].upper(),
+             "EVIDENCE · " + event["evidence_status"].replace("_", " "),
+             event["update_status"].replace("_", " "),
+             "RELATIONSHIP · " + event["relationship"],
+             "LINKS · %d" % len(event["sources"])]
+    content_type = event.get("content_type")
+    if content_type and content_type != "FACTUAL_NEWS":
+        chips.append("TYPE · " + content_type.replace("_", " "))
+    if event.get("newly_discovered"):
+        chips.append("NEWLY DISCOVERED")
     return {"event_id": event["event_id"], "age": event_layer.age_text(event, generated),
-            "chips": ["EVIDENCE · " + event["evidence_status"].replace("_", " "),
-                      event["update_status"].replace("_", " "),
-                      "RELATIONSHIP · " + event["relationship"],
-                      "LINKS · %d" % len(event["sources"])],
+            "chips": chips,
             "happened": happened, "unknown": event.get("confirmation_note"),
-            "count": "%d article%s · 1 event" % (articles, "" if articles == 1 else "s")}
+            "count": "%d captured report%s · 1 event" % (articles, "" if articles == 1 else "s")}
 
 
 OPINION_PATHS = ("/opinion/", "/analysis/", "/investingclub/", "/blog/")
@@ -1014,7 +1031,7 @@ def _tier_rows(feed: dict, alerts: dict, shown: set[str]) -> list[dict]:
         if (alerts[event["lead_story_id"]].get("selection") or {}).get("kind") == "MARKET_STUDY":
             continue  # promotions earn neither a card nor a digest row
         url = (event["sources"][0]["url"] if event["sources"] else "") or ""
-        opinion = any(tag in url.lower() for tag in OPINION_PATHS)
+        opinion = any(tag in url.lower() for tag in OPINION_PATHS) or event.get("content_type") == "OPINION"
         if event["display_state"] == "BACKGROUND" or opinion:
             kind, label = "digest", ("ANALYSIS / OPINION" if opinion else "OLDER CONTEXT")
             cap = 4
@@ -1094,6 +1111,17 @@ def _web_meta(feed: dict, mix: dict, cards: list[dict], dropped: list[dict]) -> 
               + (f" · {denied} blocked by source" if denied else "")]
     if dropped:
         footer.append(f"{len(dropped)} theme{'s' if len(dropped) > 1 else ''} kept in the report only")
+    market = feed.get("market_context") or {}
+    if market.get("status") == "OK":
+        bits = []
+        for instrument in market.get("instruments") or []:
+            price, change = instrument.get("price_usd"), instrument.get("change_24h_pct")
+            if price is None:
+                continue
+            shown = f"{price:,.2f}" if abs(price) < 100 else f"{price:,.0f}"
+            bits.append(f"{instrument['symbol']} ${shown}" + (f" ({change:+.1f}% 24h)" if change is not None else ""))
+        if bits:
+            footer.append("Context: " + " · ".join(bits) + f" · {market['provider']}, {_time(market['fetched_at'], model.SGT)} SGT — provider-aggregated with delay; not total market volume")
     footer.append("Full archive: catalyst_brief.md")
     return {"is_fixture": feed["is_fixture"], "up": mix["positive"], "down": mix["negative"], "denominator": denominator,
             "summary_line": (feed.get("events") or {}).get("summary_line"),

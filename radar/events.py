@@ -361,6 +361,14 @@ def build(feed: dict, config: dict, history: dict, now) -> tuple[dict, dict]:
             "limited_access": any(model.briefing_copy(alert)["detail_state"] in {"HEADLINE_ONLY", "SOCIAL_POST"} for alert in members),
             "kept_separate": entry["separations"], "grouping_reference": REFERENCE,
         }
+        event["content_type"] = (lead.get("extraction") or {}).get("content_type") or "FACTUAL_NEWS"
+        if event["content_type"] == "OPINION" and status == "NEW_EVENT":
+            event["what_changed"] = changes + ["Opinion/analysis published; a new argument is not a new factual development"]
+        late = previous is None and newest is not None and newest < now - timedelta(hours=24)
+        event["newly_discovered"] = bool(late)
+        if late:
+            event["discovery_note"] = ("First scan seeing this development, but the story itself is %s: newly discovered here, "
+                                       "not newly happened." % age_text(event, now).lower())
         event["selection_reason"] = selection_reason(event, now)
         built.append(event)
         # Keyed by event id: `built` is sorted before the history is written, so a positional pair would mis-align.
@@ -468,7 +476,8 @@ def display_events(feed: dict, limits: dict | None = None) -> list[dict]:
     events = block.get("events", [])
     maximum = (limits or {}).get("events", options_["max_cards"])
     background = (limits or {}).get("background", options_["background_cards"])
-    live = [event for event in events if event["display_state"] in {"NEW_EVENT", "MEANINGFUL_UPDATE"}]
+    live = [event for event in events if event["display_state"] in {"NEW_EVENT", "MEANINGFUL_UPDATE"}
+            and event.get("content_type") != "OPINION"]
     older = [event for event in events if event["display_state"] == "BACKGROUND"]
     chosen = live[:maximum]
     if len(chosen) < maximum and older:
@@ -499,26 +508,64 @@ def deterministic_items(feed: dict, limits: dict | None = None) -> list[dict]:
     return items
 
 
+def _links_block(position: int, event: dict, now) -> str:
+    lines = ["%d. [%s] %s" % (position, event["event_id"].upper()[:8], event["headline"][:180]),
+             "   %s | %s | %s | %s" % (event["update_status"].replace("_", " ").title(),
+                                        event["evidence_status"].replace("_", " ").title(),
+                                        event["relationship"], age_text(event, now))]
+    if event.get("newly_discovered"):
+        lines.append("   " + event.get("discovery_note", "Newly discovered here, not newly happened."))
+    if event["update_status"] == "MEANINGFUL_UPDATE" and event.get("what_changed"):
+        lines.append("   Changed: " + "; ".join(event["what_changed"])[:280])
+    lines.append("   " + event["confirmation_note"])
+    for source in event["sources"]:
+        stamp = (model.timestamp(source["published_at"]).astimezone(model.SGT).strftime("%d %b %H:%M")
+                 if source["published_at"] else "publication time unknown")
+        lines.append("   - %s (%s SGT): %s" % (source["name"], stamp, source["url"] or "no link captured"))
+    return "\n".join(lines)
+
+
+def links_messages(feed: dict, events: list[dict], now, limit: int = 3900) -> list[str]:
+    """Clickable source links split at event boundaries, because an image cannot carry a link.
+
+    Every displayed event and every captured link is delivered: messages are packed below the
+    Telegram text limit and continue with a labelled header instead of truncating anything away.
+    """
+    header = ("Market Catalyst Radar — sources for the cards above\n"
+              "Information only, not investment advice. Each link is the captured publisher page.")
+    if not events:
+        return []
+    blocks = [_links_block(position, event, now) for position, event in enumerate(events, 1)]
+    continuation = header + " (continued)"
+    messages, current = [], header
+    for block in blocks:
+        piece = block
+        while piece:
+            if len(current + "\n\n" + piece) <= limit:
+                current += "\n\n" + piece
+                piece = ""
+                break
+            if current not in (header, continuation):
+                messages.append(current)
+                current = continuation
+                continue
+            keep = piece
+            while len(current + "\n\n" + keep) > limit and "\n" in keep:
+                keep = keep.rsplit("\n", 1)[0]
+            room = max(1, limit - len(current) - 3)
+            if len(keep) > room:
+                keep = keep[:room].rsplit(" ", 1)[0] or piece[:room]
+            current += "\n\n" + keep
+            messages.append(current)
+            current = continuation
+            piece = piece[len(keep):].lstrip("\n")
+    messages.append(current)
+    if len(messages) > 1:
+        total = len(messages)
+        messages = [text + "\n[Source list part %d of %d]" % (index + 1, total) for index, text in enumerate(messages)]
+    return messages
+
+
 def links_message(feed: dict, events: list[dict], now) -> str:
-    """Clickable source links, because an image cannot carry a link."""
-    lines = ["Market Catalyst Radar — sources for the cards above",
-             "Information only, not investment advice. Each link is the captured publisher page."]
-    for position, event in enumerate(events, 1):
-        lines.append("")
-        lines.append("%d. [%s] %s" % (position, event["event_id"].upper()[:8], event["headline"][:180]))
-        lines.append("   %s | %s | %s | %s" % (event["update_status"].replace("_", " ").title(),
-                                               event["evidence_status"].replace("_", " ").title(),
-                                               event["relationship"], age_text(event, now)))
-        if event["update_status"] == "MEANINGFUL_UPDATE" and event.get("what_changed"):
-            lines.append("   Changed: " + "; ".join(event["what_changed"])[:280])
-        lines.append("   " + event["confirmation_note"])
-        for source in event["sources"][:6]:
-            stamp = (model.timestamp(source["published_at"]).astimezone(model.SGT).strftime("%d %b %H:%M")
-                     if source["published_at"] else "publication time unknown")
-            lines.append("   - %s (%s SGT): %s" % (source["name"], stamp, source["url"] or "no link captured"))
-        if len(event["sources"]) > 6:
-            lines.append("   - %d further captures are listed in catalyst_brief.md" % (len(event["sources"]) - 6))
-    text = "\n".join(lines)
-    if len(text) > 4000:
-        text = text[:3960].rsplit("\n", 1)[0] + "\n\nTruncated for the message limit; every link is in catalyst_brief.md."
-    return text
+    """Single-text form kept for inspection and tests; publishing uses links_messages."""
+    return "\n\n".join(links_messages(feed, events, now))

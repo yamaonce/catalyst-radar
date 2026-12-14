@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -29,6 +31,8 @@ class Source:
     tier: str = ""
     owner: str = ""
     window_limited: str = "Feed exposes only its most recent items; older releases are not retrievable here."
+    purpose: str = ""
+    user_agent: str | None = None
 
 
 CREDIBILITY_TIERS = {
@@ -38,43 +42,105 @@ CREDIBILITY_TIERS = {
 }
 
 
-SOURCES = {source.id: source for source in (
-    Source("fed", "Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
-    Source("bea", "Bureau of Economic Analysis", "https://apps.bea.gov/rss/rss.xml", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
-    Source("bls_jobs", "Bureau of Labor Statistics / employment", "https://www.bls.gov/feed/empsit.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
-    Source("yahoo_finance", "Yahoo Finance RSS", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=NVDA,TSLA,AAPL,MSFT,AMZN,META,AMD,GOOGL,SPY,QQQ,AVGO,TSM,COIN&region=US&lang=en-US", "NEWS", tier="WIRE"),
-    Source("cnbc", "CNBC / top news", "https://www.cnbc.com/id/100003114/device/rss/rss.html", "NEWS", tier="WIRE"),
-    Source("bbc_business", "BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml", "NEWS", tier="WIRE"),
-    Source("guardian_business", "Guardian / US business", "https://www.theguardian.com/us/business/rss", "NEWS", tier="WIRE"),
-    Source("coindesk", "CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/", "NEWS", tier="WIRE"),
-    Source("cointelegraph", "Cointelegraph", "https://cointelegraph.com/rss", "NEWS", tier="WIRE"),
-    Source("decrypt", "Decrypt", "https://decrypt.co/feed", "NEWS", tier="WIRE"),
-    Source("boe", "Bank of England", "https://www.bankofengland.co.uk/rss/news", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
-    Source("fdic", "FDIC / official press releases", "https://public.govdelivery.com/topics/USFDIC_26/feed.rss", "PRIMARY", tier="WIRE"),
-    Source("bls_latest", "Bureau of Labor Statistics / latest releases", "https://www.bls.gov/feed/bls_latest.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
-    Source("bls_cpi", "Bureau of Labor Statistics / consumer prices (CPI)", "https://www.bls.gov/feed/cpi.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
-    Source("bls_ppi", "Bureau of Labor Statistics / producer prices (PPI)", "https://www.bls.gov/feed/ppi.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE"),
-    Source("nvidia_newsroom", "NVIDIA newsroom (company-published)", "https://nvidianews.nvidia.com/rss.xml", "PRIMARY", tier="WIRE", owner="NVDA"),
-    Source("apple_newsroom", "Apple Newsroom (company-published)", "https://www.apple.com/newsroom/rss-feed.rss", "PRIMARY", tier="WIRE", owner="AAPL"),
-    Source("tesla_ir", "Tesla investor relations (company-published)", "https://ir.tesla.com/rss.xml", "PRIMARY", tier="WIRE", owner="TSLA"),
-    Source("amazon_news", "Amazon news (company-published)", "https://www.aboutamazon.com/rss/feed.rss", "PRIMARY", tier="WIRE", owner="AMZN"),
-    Source("meta_newsroom", "Meta Newsroom (company-published)", "https://about.fb.com/news/feed/", "PRIMARY", tier="WIRE", owner="META"),
-    Source("google_blog", "Google/Alphabet blog", "https://blog.google/feed/", "NEWS", tier="WIRE", owner="GOOGL"),
-    Source("coinbase_blog", "Coinbase blog", "https://blog.coinbase.com/feed", "NEWS", tier="WIRE", owner="COIN"),
-    Source("telegram_walter", "Telegram @WalterBloomberg", "https://t.me/s/WalterBloomberg", "SOCIAL", "telegram", tier="AGGREGATOR"),
-    Source("telegram_watcherguru", "Telegram @watcherguru", "https://t.me/s/watcherguru", "SOCIAL", "telegram", tier="AGGREGATOR"),
-    Source("telegram_financialjuice", "Telegram @FinancialJuice", "https://t.me/s/FinancialJuice", "SOCIAL", "telegram", tier="AGGREGATOR"),
-    Source("telegram_livesquaw", "Telegram @livesquaw", "https://t.me/s/livesquaw", "SOCIAL", "telegram", tier="AGGREGATOR"),
-)}
+# The SEC asks public-API clients to identify themselves with a contact; this exact agent
+# measured HTTP 200 on data.sec.gov and efts.sec.gov on 2026-12-14 from this machine.
+SEC_USER_AGENT = "CatalystRadar/1.0 (information-only research; contact yama@example.com)"
+
+EDGAR_CIKS = (
+    ("NVDA", "NVIDIA", "0001045810"), ("TSLA", "Tesla", "0001318605"), ("AAPL", "Apple", "0000320193"),
+    ("MSFT", "Microsoft", "0000789019"), ("AMZN", "Amazon", "0001018724"), ("META", "Meta Platforms", "0001326801"),
+    ("AMD", "AMD", "0000002488"), ("GOOGL", "Alphabet", "0001652044"), ("AVGO", "Broadcom", "0001730168"),
+    ("TSM", "TSMC", "0001046179"), ("COIN", "Coinbase", "0001679788"),
+)
+
+_BASE_SOURCES = (
+    Source("fed", "Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
+           purpose="Official policy releases and press statements from the US central bank."),
+    Source("bea", "Bureau of Economic Analysis", "https://apps.bea.gov/rss/rss.xml", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
+           purpose="Official GDP, income and PCE releases."),
+    Source("bls_jobs", "Bureau of Labor Statistics / employment", "https://www.bls.gov/feed/empsit.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
+           purpose="Official employment-situation releases, separate from price data."),
+    Source("yahoo_finance", "Yahoo Finance RSS", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=NVDA,TSLA,AAPL,MSFT,AMZN,META,AMD,GOOGL,SPY,QQQ,AVGO,TSM,COIN&region=US&lang=en-US", "NEWS", tier="WIRE",
+           purpose="Discovery channel carrying other outlets' watchlist articles; the article publisher is stored separately."),
+    Source("cnbc", "CNBC / top news", "https://www.cnbc.com/id/100003114/device/rss/rss.html", "NEWS", tier="WIRE",
+           purpose="Market and company news discovery."),
+    Source("bbc_business", "BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml", "NEWS", tier="WIRE",
+           purpose="Independent non-US business coverage for macro and company developments."),
+    Source("guardian_business", "Guardian / US business", "https://www.theguardian.com/us/business/rss", "NEWS", tier="WIRE",
+           purpose="Independent non-US business coverage for macro and company developments."),
+    Source("coindesk", "CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/", "NEWS", tier="WIRE",
+           purpose="Crypto market and incident news discovery."),
+    Source("cointelegraph", "Cointelegraph", "https://cointelegraph.com/rss", "NEWS", tier="WIRE",
+           purpose="Crypto market, upgrade and incident news discovery."),
+    Source("decrypt", "Decrypt", "https://decrypt.co/feed", "NEWS", tier="WIRE",
+           purpose="Crypto market, upgrade and incident news discovery."),
+    Source("boe", "Bank of England", "https://www.bankofengland.co.uk/rss/news", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
+           purpose="Official UK policy releases relevant to global rates."),
+    Source("fdic", "FDIC / official press releases", "https://public.govdelivery.com/topics/USFDIC_26/feed.rss", "PRIMARY", tier="WIRE",
+           purpose="Official US banking-regulator announcements."),
+    Source("bls_latest", "Bureau of Labor Statistics / latest releases", "https://www.bls.gov/feed/bls_latest.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
+           purpose="All official BLS releases as published."),
+    Source("bls_cpi", "Bureau of Labor Statistics / consumer prices (CPI)", "https://www.bls.gov/feed/cpi.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
+           purpose="Official consumer-price releases, separate from employment data."),
+    Source("bls_ppi", "Bureau of Labor Statistics / producer prices (PPI)", "https://www.bls.gov/feed/ppi.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
+           purpose="Official producer-price releases, separate from employment data."),
+    Source("nvidia_newsroom", "NVIDIA newsroom (company-published)", "https://nvidianews.nvidia.com/rss.xml", "PRIMARY", tier="WIRE", owner="NVDA",
+           purpose="NVDA's own announcements; establishes the announcement, not every claim inside it."),
+    Source("apple_newsroom", "Apple Newsroom (company-published)", "https://www.apple.com/newsroom/rss-feed.rss", "PRIMARY", tier="WIRE", owner="AAPL",
+           purpose="AAPL's own announcements."),
+    Source("tesla_ir", "Tesla investor relations (company-published)", "https://ir.tesla.com/rss.xml", "PRIMARY", tier="WIRE", owner="TSLA",
+           purpose="TSLA's own investor announcements."),
+    Source("amazon_news", "Amazon news (company-published)", "https://www.aboutamazon.com/rss/feed.rss", "PRIMARY", tier="WIRE", owner="AMZN",
+           purpose="AMZN's own announcements."),
+    Source("meta_newsroom", "Meta Newsroom (company-published)", "https://about.fb.com/news/feed/", "PRIMARY", tier="WIRE", owner="META",
+           purpose="META's own announcements."),
+    Source("google_blog", "Google/Alphabet blog", "https://blog.google/feed/", "NEWS", tier="WIRE", owner="GOOGL",
+           purpose="GOOGL product and corporate posts."),
+    Source("coinbase_blog", "Coinbase blog", "https://blog.coinbase.com/feed", "NEWS", tier="WIRE", owner="COIN",
+           purpose="COIN product and corporate posts."),
+    Source("msft_news", "Microsoft news (company-published)", "https://news.microsoft.com/feed/", "PRIMARY", tier="WIRE", owner="MSFT",
+           purpose="MSFT's own announcements; measured HTTP 200 on 2026-12-14."),
+    Source("eth_blog", "Ethereum Foundation Blog", "https://blog.ethereum.org/feed.xml", "PRIMARY", tier="WIRE", owner="ETH",
+           purpose="Official Ethereum protocol announcements, upgrade schedules and post-incident statements; measured HTTP 200 on 2026-12-14."),
+    Source("telegram_walter", "Telegram @WalterBloomberg", "https://t.me/s/WalterBloomberg", "SOCIAL", "telegram", tier="AGGREGATOR",
+           purpose="Fast headline reposts; a channel name is not verification."),
+    Source("telegram_watcherguru", "Telegram @watcherguru", "https://t.me/s/watcherguru", "SOCIAL", "telegram", tier="AGGREGATOR",
+           purpose="Fast headline reposts; a channel name is not verification."),
+    Source("telegram_financialjuice", "Telegram @FinancialJuice", "https://t.me/s/FinancialJuice", "SOCIAL", "telegram", tier="AGGREGATOR",
+           purpose="Fast headline reposts; a channel name is not verification."),
+    Source("telegram_livesquaw", "Telegram @livesquaw", "https://t.me/s/livesquaw", "SOCIAL", "telegram", tier="AGGREGATOR",
+           purpose="Fast headline reposts; a channel name is not verification."),
+    Source("manual_ingestion", "Owner-submitted material", "", "NEWS", parser="manual", tier="AGGREGATOR",
+           purpose="Explicit owner route for pasted text, a submitted link or a stored PDF; nothing is fetched from a mailbox and material is attributed, never treated as independently verified.",
+           window_limited="Manual submissions are read from data/manual; no network fetch is made for them."),
+)
+
+_EDGAR_SOURCES = tuple(
+    Source("edgar_" + symbol.lower(), "SEC EDGAR filings — %s (%s)" % (company, symbol),
+           "https://data.sec.gov/submissions/CIK%s.json" % cik, "PRIMARY", parser="edgar",
+           tier="WIRE", owner=symbol, user_agent=SEC_USER_AGENT,
+           purpose="Official %s filings (8-K, 6-K, 10-Q, 10-K) read directly from SEC EDGAR; the filing itself rather than media coverage." % company,
+           window_limited="The submissions JSON lists only the most recent filings block; older filings need the per-year index files, which are not read here.")
+    for symbol, company, cik in EDGAR_CIKS
+)
+
+SOURCES = {source.id: source for source in (*_BASE_SOURCES, *_EDGAR_SOURCES)}
 DISABLED = {
-    "sec_edgar": "Disabled: measured 2026-12-13 from this machine and from the cloud sandbox, every public EDGAR endpoint "
-                 "(browse-edgar, data.sec.gov, efts.sec.gov full-text search) returned HTTP 403 from Server: AkamaiGHost with an identical "
-                 "4818-byte HTML body even when the SEC-required identifying User-Agent was sent. That is an edge/network block, not a "
-                 "missing API key, so no SEC filing coverage is claimed and no access route is bypassed.",
     "x": "Disabled: no authorized X API access configured; no scraping or paid subscription added.",
     "reddit": "Disabled: no authorized Reddit data interface configured.",
     "stocktwits": "Disabled: no supported authenticated data interface configured.",
     "paid_wires": "Disabled: no direct Reuters/Bloomberg licensed feed; reposts are not wire access.",
+    "nasdaq_halts": "Disabled: measured 2026-12-14, https://www.nasdaqtrader.com/Trader.aspx?Symbol=NVDA returns HTTP 200 but serves a "
+                    "'Page Not Available' notice; the halts/resumptions page has been removed and no replacement public endpoint was "
+                    "verified, so no trading-halt coverage is claimed and no alternate route is probed.",
+    "eia": "Disabled: measured 2026-12-14, the EIA Today in Energy feed returned HTTP 406 and the press-room feed returned HTTP 404. "
+           "The EIA open-data API requires a free registered key, which stays an optional owner configuration; no energy coverage is claimed.",
+    "amd_ir": "Disabled: measured 2026-12-14, https://ir.amd.com/rss/news_rss.aspx returned HTTP 404; AMD coverage comes from its SEC "
+              "EDGAR filings (edgar_amd) instead, and no invented IR feed URL is registered.",
+    "tsmc_pr": "Disabled: measured 2026-12-14, https://pr.tsmc.com/english/rss returned HTTP 403 behind a Cloudflare challenge page. "
+               "That is an access control and is not bypassed; TSMC coverage comes from edgar_tsm (Form 6-K) instead.",
+    "avgo_ir": "Disabled: measured 2026-12-14, https://investors.broadcom.com/rss/news returned HTTP 403 (Access Denied); Broadcom "
+               "coverage comes from edgar_avgo instead.",
 }
 ALIASES = {
     "NVDA": ("nvidia",), "TSLA": ("tesla",), "AAPL": ("apple",), "MSFT": ("microsoft",),
@@ -129,23 +195,65 @@ class AllowedRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch(source: Source) -> bytes:
+class SourceNotModified(SourceError):
+    """The origin answered a conditional request with HTTP 304; the stored capture is still current."""
+
+    def __init__(self):
+        super().__init__("SOURCE_NOT_MODIFIED")
+
+
+DEFAULT_USER_AGENT = "CatalystRadar/1.0 (information-only public-feed reader)"
+DEFAULT_ACCEPT = "application/rss+xml, application/atom+xml, text/html, application/xml;q=0.9"
+RETRY_STATUS = {429, 500, 502, 503, 504}
+RETRY_DELAY_SECONDS = 2.0
+
+
+def fetch(source: Source, cache: dict | None = None, *, sleep=time.sleep) -> bytes:
     if SOURCES.get(source.id) != source:
         raise SourceError("UNREGISTERED_SOURCE")
     opener = urllib.request.build_opener(AllowedRedirect(urlsplit(source.url).hostname), urllib.request.HTTPSHandler(context=tls_context()))
     # The UA+Accept pair is load-bearing: bls.gov's Akamai edge answers 403 to the bare "CatalystRadar/1.0"
     # agent but 200 to this exact request, measured 2026-12-14 from this machine and from the cloud sandbox.
-    request = urllib.request.Request(source.url, headers={"User-Agent": "CatalystRadar/1.0 (information-only public-feed reader)", "Accept": "application/rss+xml, application/atom+xml, text/html, application/xml;q=0.9"})
-    try:
-        with opener.open(request, timeout=15) as response:
-            payload = response.read(MAX_BYTES + 1)
-    except urllib.error.HTTPError as error:
-        marker = error.headers.get(DENIAL_MARKER) if error.headers else None
-        if error.code in (403, 429) and marker:
-            raise OriginDenied(error.code, marker)
-        raise
+    headers = {"User-Agent": source.user_agent or DEFAULT_USER_AGENT,
+               "Accept": "application/json" if source.parser == "edgar" else DEFAULT_ACCEPT}
+    entry = (cache or {}).get(source.url) or {}
+    if entry.get("etag"):
+        headers["If-None-Match"] = entry["etag"]
+    if entry.get("last_modified"):
+        headers["If-Modified-Since"] = entry["last_modified"]
+    attempt = 0
+    while True:
+        request = urllib.request.Request(source.url, headers=headers)
+        try:
+            with opener.open(request, timeout=15) as response:
+                payload = response.read(MAX_BYTES + 1)
+                validators = {key: value for key, value in
+                              (("etag", response.headers.get("ETag")), ("last_modified", response.headers.get("Last-Modified")))
+                              if value}
+        except urllib.error.HTTPError as error:
+            marker = error.headers.get(DENIAL_MARKER) if error.headers else None
+            if error.code in (403, 429) and marker:
+                raise OriginDenied(error.code, marker)
+            if error.code == 304:
+                raise SourceNotModified()
+            # One bounded retry on transient transport trouble; an origin denial is never retried.
+            if error.code in RETRY_STATUS and attempt == 0:
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                sleep(float(retry_after) if retry_after and retry_after.isdigit() and int(retry_after) <= 5 else RETRY_DELAY_SECONDS)
+                attempt += 1
+                continue
+            raise
+        except (TimeoutError, urllib.error.URLError):
+            if attempt == 0:
+                sleep(RETRY_DELAY_SECONDS)
+                attempt += 1
+                continue
+            raise
+        break
     if len(payload) > MAX_BYTES:
         raise SourceError("SOURCE_RESPONSE_TOO_LARGE")
+    if cache is not None:
+        cache[source.url] = {**validators, "fetched_at": iso(datetime.now(timezone.utc))}
     return payload
 
 
@@ -307,6 +415,108 @@ def parse_telegram(payload: bytes) -> list[dict]:
     if not parser.records:
         raise SourceError("NO_PUBLIC_MESSAGES_COVERAGE_UNKNOWN")
     return parser.records
+
+
+EDGAR_FORMS = {"8-K", "8-K/A", "6-K", "6-K/A", "10-Q", "10-Q/A", "10-K", "10-K/A"}
+EARNINGS_ITEMS = "2.02"
+
+
+def _edgar_published(filing_date, acceptance) -> str | None:
+    """EDGAR publishes acceptanceDateTime in US Eastern without an offset; make it aware honestly."""
+    if acceptance:
+        try:
+            naive = datetime.fromisoformat(str(acceptance))
+        except ValueError:
+            naive = None
+        if naive is not None:
+            if naive.tzinfo is None:
+                try:
+                    from zoneinfo import ZoneInfo
+                    naive = naive.replace(tzinfo=ZoneInfo("America/New_York"))
+                except Exception:
+                    # Fixed-offset fallback: US daylight time runs roughly mid-March to early November.
+                    naive = naive.replace(tzinfo=timezone(timedelta(hours=-4 if 3 < naive.month < 11 else -5)))
+            return iso(naive)
+    if filing_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(filing_date)):
+        return iso(datetime.fromisoformat(str(filing_date)).replace(tzinfo=timezone.utc))
+    return None
+
+
+def parse_edgar(payload: bytes) -> list[dict]:
+    """Records are built only from fields EDGAR supplies; nothing is inferred or filled in."""
+    data = json.loads(payload)
+    if not isinstance(data, dict):
+        raise SourceError("EDGAR_SHAPE_UNEXPECTED")
+    cik = str(data.get("cik") or "")
+    recent = (data.get("filings") or {}).get("recent") or {}
+    forms = recent.get("form") or []
+    if not isinstance(forms, list) or not forms:
+        raise SourceError("EDGAR_NO_FILINGS_BLOCK")
+    columns = {name: (recent.get(name) or []) for name in
+               ("accessionNumber", "filingDate", "reportDate", "acceptanceDateTime", "primaryDocument", "primaryDocDescription", "items")}
+    records = []
+    for index, form in enumerate(forms):
+        column = lambda name: str(columns[name][index]) if index < len(columns[name]) and columns[name][index] is not None else ""
+        if form not in EDGAR_FORMS:
+            records.append({"invalid": "FORM_OUTSIDE_REQUESTED_SET"})
+            continue
+        accession, primary = column("accessionNumber"), column("primaryDocument")
+        url = None
+        if cik and primary and re.fullmatch(r"\d{10}-\d{2}-\d{6}", accession):
+            url = "https://www.sec.gov/Archives/edgar/data/%s/%s/%s" % (cik, accession.replace("-", ""), primary)
+        description = plain(column("primaryDocDescription")) or form
+        items = column("items")
+        headline = "%s filing — %s" % (form, description) if description != form else "%s filing submitted to the SEC" % form
+        if items:
+            headline += " (Items %s)" % items
+        lines = ["Form: " + form,
+                 "Filed: " + (column("filingDate") or "date not stated"),
+                 "Accepted: " + (column("acceptanceDateTime") or "time not stated") + " (US Eastern as published by EDGAR)",
+                 "Period of report: " + (column("reportDate") or "not stated")]
+        if items:
+            lines.append("Items: " + items)
+        if url:
+            lines.append("Primary document: " + url)
+        records.append({"key": (accession or "row%d" % index) + ":" + form + ":" + primary,
+                        "headline": headline[:400], "summary": headline[:400],
+                        "full_text": headline + "\n\n" + "\n".join(lines),
+                        "source_url": url,
+                        "published_at": _edgar_published(column("filingDate"), column("acceptanceDateTime")),
+                        "origin_ref": url or ("edgar:" + accession + ":" + form),
+                        "form": form, "items": items})
+    return records
+
+
+def manual_records(root: Path) -> list[dict]:
+    """Owner-submitted material from `radar ingest`; stored locally, never fetched from a mailbox."""
+    directory = root / "data" / "manual"
+    if not directory.exists():
+        return []
+    records = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            data = read_json(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("title"), str) or not data["title"].strip():
+            continue
+        title = " ".join(data["title"].split())[:400]
+        url = data.get("url") if isinstance(data.get("url"), str) and data["url"].startswith("https://") and safe_url(data["url"]) else None
+        text = data.get("text") if isinstance(data.get("text"), str) and data["text"].strip() else None
+        kind = data.get("kind") or ("PDF" if data.get("pdf_path") else "URL" if url else "TEXT")
+        if kind == "PDF":
+            body = (title + "\n\nOwner-submitted PDF stored at " + str(data.get("pdf_path")) +
+                    ". Text extraction is not available in the stdlib+Pillow runtime, so only the owner-supplied title is carried.")
+        else:
+            body = text or title
+        records.append({"key": str(data.get("id") or path.stem), "headline": title,
+                        "summary": title if not text else " ".join(text.split())[:2000],
+                        "full_text": body, "source_url": url,
+                        "published_at": parse_date(data.get("published_at")),
+                        "origin_ref": url or ("manual:" + str(data.get("id") or path.stem)),
+                        "publisher_hint": data.get("publisher") if isinstance(data.get("publisher"), str) and data["publisher"].strip() else None,
+                        "manual_access": {"kind": kind, "note": data.get("access_note")}})
+    return records
 
 
 def match_symbols(text: str, watchlist: list[str]) -> list[str]:
@@ -481,6 +691,13 @@ PUBLISHER_BY_HOST = {
     "theguardian.com": "The Guardian", "bankofengland.co.uk": "Bank of England",
     "bls.gov": "U.S. Bureau of Labor Statistics", "sec.gov": "U.S. SEC EDGAR",
     "yahoo.com": "Yahoo Finance",
+    "news.microsoft.com": "Microsoft", "blogs.microsoft.com": "Microsoft",
+    "blog.ethereum.org": "Ethereum Foundation", "ethereum.org": "Ethereum Foundation",
+    "cointelegraph.com": "Cointelegraph", "decrypt.co": "Decrypt",
+    "apple.com": "Apple", "aboutamazon.com": "Amazon", "about.fb.com": "Meta",
+    "nvidianews.nvidia.com": "NVIDIA", "ir.tesla.com": "Tesla", "tesla.com": "Tesla",
+    "amd.com": "AMD", "tsmc.com": "TSMC", "broadcom.com": "Broadcom",
+    "federalreserve.gov": "Federal Reserve", "bea.gov": "Bureau of Economic Analysis",
 }
 
 
@@ -490,6 +707,8 @@ def publisher_name(record: dict, source: Source) -> str:
     Aggregator feeds (Yahoo Finance RSS) carry other outlets' articles, so the feed name
     is the discovery channel only; the article URL host names the publisher.
     """
+    if record.get("publisher_hint"):
+        return record["publisher_hint"]
     if source.kind == "PRIMARY":
         return source.name
     host = (urlsplit(record.get("source_url") or "").hostname or "").lower()
@@ -523,6 +742,12 @@ def normalize(record: dict, source: Source, captured: str, watchlist: list[str],
     }
     result.update(classify(record["headline"], symbols))
     result.update(briefing_metadata(record, watchlist))
+    if record.get("form"):
+        result["filing_form"] = record["form"]
+        if record.get("items"):
+            result["filing_items"] = record["items"]
+    if record.get("manual_access"):
+        result["manual_access"] = record["manual_access"]
     result["credibility"] = {"tier": source.tier or ("WIRE" if source.kind != "SOCIAL" else "AGGREGATOR"),
                              "reference": "credibility-tiers-v1", "basis": source.name}
     named = result["selection"]["headline_symbols"]
@@ -568,6 +793,8 @@ def error_code(error: Exception) -> str:
         return "NETWORK_OR_TLS_FAILURE"
     if isinstance(error, ET.ParseError):
         return "MALFORMED_XML"
+    if isinstance(error, json.JSONDecodeError):
+        return "MALFORMED_JSON"
     if isinstance(error, UnicodeError):
         return "INVALID_TEXT_ENCODING"
     if isinstance(error, SourceError):
@@ -582,6 +809,14 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
     state_path = root / "state" / "collection.json"
     previous = read_json(state_path) if state_path.exists() else {"sources": {}, "observations": {}}
     observations = previous["observations"]
+    # Conditional-request cache and the optional live stages only run on real fetches; an
+    # injected test fetcher keeps the pipeline fully deterministic and offline.
+    live = fetcher is fetch
+    cache_path = root / "state" / "http_cache.json"
+    cache = read_json(cache_path) if (live and cache_path.exists()) else {}
+    if not isinstance(cache, dict):
+        cache = {}
+    active_fetch = (lambda source: fetch(source, cache)) if live else fetcher
     statuses, alerts, raw_ids = [], [], []
     for source_id in config["source_ids"]:
         source = SOURCES[source_id]
@@ -589,21 +824,45 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
         last = record.get("last_success_at")
         failures = record.get("consecutive_failures", 0)
         status = {"id": source_id, "name": source.name, "source_type": source.kind, "status": "FAILED", "attempted_at": captured,
+                  "purpose": source.purpose or None,
                   "last_success_at": last, "records_scanned": None, "matched_records": 0, "omitted_records": 0,
                   "reason": None, "transport": "NOT_FETCHED", "parse_status": "NOT_ATTEMPTED",
                   "consecutive_failures": failures, "window_limited": True, "window_note": source.window_limited,
                   "oldest_publication": None, "newest_publication": None, "coverage_gap": None,
                   "coverage": "Latest public feed/preview only; not a complete historical or market-wide scan."}
         try:
-            payload = fetcher(source)
-            status["transport"] = "FETCHED"
-            raw_id = digest({"source": source_id, "payload_hex": payload.hex()})
-            raw_ids.append(raw_id)
-            suffix = ".html" if source.parser == "telegram" else ".xml"
-            raw_path = root / "data" / "raw" / (source_id + "-" + raw_id[:20] + suffix)
-            atomic_write(raw_path, payload)
-            status["raw_capture"] = str(raw_path.relative_to(root))
-            records = parse_telegram(payload) if source.parser == "telegram" else parse_rss(payload)
+            if source.parser == "manual":
+                records = manual_records(root)
+                status["transport"] = "LOCAL_FILES"
+            else:
+                try:
+                    payload = active_fetch(source)
+                    status["transport"] = "FETCHED"
+                except SourceNotModified:
+                    capture_path = root / record["raw_capture"] if record.get("raw_capture") else None
+                    if capture_path and capture_path.exists():
+                        payload = capture_path.read_bytes()
+                        status["transport"] = "NOT_MODIFIED"
+                    elif live:
+                        # Nothing stored to re-parse: drop the conditional headers and refetch in full
+                        # rather than failing a source the origin just confirmed is unchanged.
+                        cache.pop(source.url, None)
+                        payload = fetch(source, cache)
+                        status["transport"] = "FETCHED"
+                    else:
+                        raise SourceError("NOT_MODIFIED_WITHOUT_LOCAL_CAPTURE")
+                raw_id = digest({"source": source_id, "payload_hex": payload.hex()})
+                raw_ids.append(raw_id)
+                suffix = ".html" if source.parser == "telegram" else ".json" if source.parser == "edgar" else ".xml"
+                raw_path = root / "data" / "raw" / (source_id + "-" + raw_id[:20] + suffix)
+                atomic_write(raw_path, payload)
+                status["raw_capture"] = str(raw_path.relative_to(root))
+                if source.parser == "telegram":
+                    records = parse_telegram(payload)
+                elif source.parser == "edgar":
+                    records = parse_edgar(payload)
+                else:
+                    records = parse_rss(payload)
             status["parse_status"] = "PARSED"
             status["records_scanned"] = len(records)
             reasons = {}
@@ -622,6 +881,9 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
                 source_alerts.append(alert)
             status.update(status="OK", last_success_at=captured, matched_records=len(source_alerts),
                           omitted_records=sum(reasons.values()), omission_reasons=reasons, consecutive_failures=0)
+            if status["transport"] == "NOT_MODIFIED":
+                status["coverage"] = ("Origin answered a conditional request with HTTP 304: unchanged since the last "
+                                      "successful fetch, so the stored capture was re-parsed and no bytes were transferred.")
             status["oldest_publication"] = min((r["published_at"] for r in records if r.get("published_at")), default=None)
             status["newest_publication"] = max((r["published_at"] for r in records if r.get("published_at")), default=None)
             if last and not source_alerts:
@@ -661,6 +923,12 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
     ok = sum(s["status"] == "OK" for s in active)
     state = "UNKNOWN" if not active else ("OK" if ok == len(active) else "PARTIAL" if ok else "FAILED")
     unique = deduplicate(alerts)
+    from . import extract
+    access_summary = None
+    if live and (config.get("content") or {}).get("enabled"):
+        from . import content
+        access_summary = content.enrich(unique, config, root)
+    extract.annotate_all(unique)
     feed = {"schema_version": 1, "mode": "INFORMATION_ONLY", "is_fixture": False,
             "feed_id": digest({"raw": sorted(raw_ids), "start": iso(start), "end": captured})[:24], "generated_at": captured,
             "coverage": {"start": iso(start), "end": captured, "completeness": "BOUNDED_SAMPLE" if ok else "UNKNOWN",
@@ -681,7 +949,15 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
                             "Topic context is a deterministic plain-English explanation with matched evidence and uncertainty notes, not verification or a directional prediction. No calibrated score or forecast.",
                             "Briefing selection excludes teaser-only, title-only, truncated, oversized and promotional market-study captures; all remain in the report with exclusion reasons. Selected captured headline/summary text is not clipped in images.",
                             "No social baseline is collected; mentions are not spikes, trends or early signals.",
-                            "Exact-origin grouping does not prove that differently worded stories are independent."]}
+                            "Exact-origin grouping does not prove that differently worded stories are independent.",
+                            "Article follow-through is bounded and best-effort: each story carries an access level (FULL_TEXT, PREVIEW_ONLY, HEADLINE_ONLY, FAILED) and no detailed summary is ever generated from a headline alone.",
+                            "Fact extraction copies passages from the captured text; values that are not stated stay missing and are never estimated, and prior readings are never labelled consensus.",
+                            "Market context, when present, is optional provider-aggregated crypto price data with its own delay; it is never total market volume and never a recommendation."]}
+    if access_summary is not None:
+        feed["content_access"] = access_summary
+    if live:
+        from . import market
+        feed["market_context"] = market.snapshot(config, now)
     count = sum(len(group) for group in select_alerts(feed, config["limits"]).values())
     feed["counts"].update(displayed_stories=count, omitted_stories=len(unique) - count)
     feed = assess_freshness(feed, now, config["max_feed_age_minutes"])
@@ -693,4 +969,40 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
     write_json(root / "data" / "catalyst_feed.json", feed)
     write_json(state_path, {"sources": {s["id"]: s for s in statuses}, "observations": observations})
     write_json(root / "data" / "source_status.json", {"checked_at": captured, "status": state, "sources": statuses})
+    if live:
+        write_json(cache_path, dict(sorted(cache.items())[-400:]))
     return feed
+
+
+METHOD_BY_PARSER = {
+    "rss": "RSS/Atom feed fetch over HTTPS",
+    "telegram": "Telegram public web-preview fetch",
+    "edgar": "SEC EDGAR submissions JSON fetch with the SEC-identifying User-Agent",
+    "manual": "Owner-submitted files under data/manual; no network fetch",
+}
+
+
+def registry(root: Path, status: dict | None) -> dict:
+    """Every registered endpoint with its purpose, collection method and latest measured state."""
+    measured = {entry.get("id"): entry for entry in ((status or {}).get("sources") or []) if isinstance(entry, dict)}
+    config_path = root / "config.json"
+    enabled = set()
+    if config_path.exists():
+        try:
+            enabled = set(read_json(config_path).get("source_ids") or [])
+        except (OSError, ValueError):
+            enabled = set()
+    entries = []
+    for source in SOURCES.values():
+        entry = measured.get(source.id) or {}
+        entries.append({"id": source.id, "name": source.name, "purpose": source.purpose or None,
+                        "type": source.kind, "method": METHOD_BY_PARSER.get(source.parser, source.parser),
+                        "endpoint": source.url or "local files", "enabled": source.id in enabled,
+                        "last_status": entry.get("status"), "last_success_at": entry.get("last_success_at"),
+                        "last_reason": entry.get("reason")})
+    for key, reason in DISABLED.items():
+        entries.append({"id": key, "name": key, "purpose": "No authorized or verified public interface",
+                        "type": None, "method": "none", "endpoint": None, "enabled": False,
+                        "last_status": "DISABLED", "last_success_at": None, "last_reason": reason})
+    return {"checked_at": (status or {}).get("checked_at"), "sources": entries,
+            "note": "Statuses are the latest measured scan from this machine; DISABLED entries carry their exact measured failure and are never bypassed."}

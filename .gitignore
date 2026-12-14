@@ -1,8 +1,11 @@
 .env
-/data/
-/state/
-/reports/
-/dist/
+.venv/
 __pycache__/
-*.pyc
+*.py[cod]
+data/
+reports/
+state/
+dist/
+*.zip
+.DS_Store
 AGENTS.md

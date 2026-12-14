@@ -8,11 +8,12 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from urllib.parse import urlsplit
+from unittest.mock import Mock, patch
 
 from radar.cli import load_config, main, run_pipeline
 from radar.model import FIXTURE_LABEL, FeedError, assess_freshness, briefing_copy, content_id, iso, select_alerts, story_mix, timestamp, validate_feed
-from radar.sources import SOURCES, OriginDenied, SourceError, briefing_metadata, classify, collect, deduplicate, fetch, match_symbols, normalize, parse_date, parse_rss, parse_telegram
+from radar.sources import SOURCES, DEFAULT_ACCEPT, OriginDenied, SourceError, briefing_metadata, classify, collect, deduplicate, fetch, match_symbols, normalize, parse_date, parse_rss, parse_telegram
 from radar.storage import ROOT, atomic_write, load_env, read_json, write_json
 
 NOW = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
@@ -678,6 +679,49 @@ class CollectionTests(unittest.TestCase):
         feed['alerts'][0]['source_url'] = 'file:///private/secret'
         with self.assertRaisesRegex(FeedError, 'INVALID_SOURCE_URL'):
             validate_feed(feed)
+
+
+class SourceAcceptHeaderTests(unittest.TestCase):
+    """A .gov origin can answer 406 purely to the negotiated media type, so a source may state its own Accept."""
+
+    def setUp(self):
+        self.seen = []
+
+    def opener(self, payload=b'<rss><channel></channel></rss>'):
+        def open_(request, *args, **kwargs):
+            self.seen.append(request)
+            reply = Mock()
+            reply.read.return_value = payload
+            reply.status = 200
+            reply.headers = Message()
+            reply.geturl.return_value = request.full_url
+            reply.__enter__ = lambda s: s
+            reply.__exit__ = lambda s, *a: False
+            return reply
+
+        return patch('urllib.request.OpenerDirector.open', side_effect=open_)
+
+    def test_a_source_with_accept_overrides_the_feed_default(self):
+        with self.opener():
+            fetch(SOURCES['bea'])
+            fetch(SOURCES['fed'])
+        self.assertEqual(self.seen[0].get_header('Accept'), '*/*')
+        self.assertEqual(self.seen[1].get_header('Accept'), DEFAULT_ACCEPT)
+
+    def test_edgar_keeps_json_even_when_other_sources_set_accept(self):
+        with self.opener(b'{"filings": {"recent": {}}}'):
+            fetch(SOURCES['edgar_nvda'])
+        self.assertEqual(self.seen[0].get_header('Accept'), 'application/json')
+
+    def test_the_recovered_endpoints_are_registered_at_their_final_hosts(self):
+        # Measured 2026-12-15: www.bea.gov/rss 301-redirects to apps.bea.gov and AllowedRedirect refuses
+        # the cross-host jump, so a redirect-following probe can register a URL the pipeline cannot fetch.
+        self.assertEqual(urlsplit(SOURCES['bea'].url).netloc, 'apps.bea.gov')
+        self.assertEqual(SOURCES['bea'].accept, '*/*')
+        self.assertEqual(SOURCES['eia_tie'].accept, '*/*')
+        self.assertEqual(urlsplit(SOURCES['amd_pr'].url).netloc, 'ir.amd.com')
+        self.assertEqual(urlsplit(SOURCES['avgo_pr'].url).netloc, 'investors.broadcom.com')
+        self.assertEqual(urlsplit(SOURCES['google_blog'].url).netloc, 'blog.google')
 
 
 if __name__ == '__main__':

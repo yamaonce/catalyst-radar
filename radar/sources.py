@@ -33,6 +33,7 @@ class Source:
     window_limited: str = "Feed exposes only its most recent items; older releases are not retrievable here."
     purpose: str = ""
     user_agent: str | None = None
+    accept: str | None = None
     promoter: bool = False
 
 
@@ -58,7 +59,10 @@ _BASE_SOURCES = (
     Source("fed", "Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
            purpose="Official policy releases and press statements from the US central bank."),
     Source("bea", "Bureau of Economic Analysis", "https://apps.bea.gov/rss/rss.xml", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
-           purpose="Official GDP, income and PCE releases."),
+           accept="*/*",
+           purpose="Official GDP, income and PCE releases. Measured 2026-12-15: this URL answers HTTP 406 to the narrower feed "
+                   "Accept header and 200 with 51 records to Accept: */* (urllib's own default), so the old disablement was "
+                   "content negotiation at the publisher, not a dead feed or an access block."),
     Source("bls_jobs", "Bureau of Labor Statistics / employment", "https://www.bls.gov/feed/empsit.rss", "PRIMARY", scope="MARKET_WIDE", tier="WIRE",
            purpose="Official employment-situation releases, separate from price data."),
     Source("yahoo_finance", "Yahoo Finance RSS", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=NVDA,TSLA,AAPL,MSFT,AMZN,META,AMD,GOOGL,SPY,QQQ,AVGO,TSM,COIN&region=US&lang=en-US", "NEWS", tier="WIRE",
@@ -95,14 +99,28 @@ _BASE_SOURCES = (
            purpose="AMZN's own announcements."),
     Source("meta_newsroom", "Meta Newsroom (company-published)", "https://about.fb.com/news/feed/", "PRIMARY", tier="WIRE", owner="META",
            purpose="META's own announcements."),
-    Source("google_blog", "Google/Alphabet blog", "https://blog.google/feed/", "NEWS", tier="WIRE", owner="GOOGL",
-           purpose="GOOGL product and corporate posts."),
+    Source("google_blog", "Google/Alphabet blog", "https://blog.google/rss/", "NEWS", tier="WIRE", owner="GOOGL",
+           purpose="GOOGL product and corporate posts, from the RSS link the blog advertises itself; measured HTTP 200 with 20 "
+                   "records on 2026-12-15. The earlier /feed/ path served HTML, so 0 records parsed and the source was disabled."),
     Source("coinbase_blog", "Coinbase blog", "https://blog.coinbase.com/feed", "NEWS", tier="WIRE", owner="COIN",
            purpose="COIN product and corporate posts."),
     Source("msft_news", "Microsoft news (company-published)", "https://news.microsoft.com/feed/", "PRIMARY", tier="WIRE", owner="MSFT",
            purpose="MSFT's own announcements; measured HTTP 200 on 2026-12-14."),
     Source("eth_blog", "Ethereum Foundation Blog", "https://blog.ethereum.org/feed.xml", "PRIMARY", tier="WIRE", owner="ETH",
            purpose="Official Ethereum protocol announcements, upgrade schedules and post-incident statements; measured HTTP 200 on 2026-12-14."),
+    Source("amd_pr", "AMD newsroom (company-published)", "https://ir.amd.com/news-events/press-releases/rss", "PRIMARY",
+           tier="WIRE", owner="AMD",
+           purpose="AMD's own press releases, read from the RSS link published on its own press-release page; measured HTTP 200 "
+                   "with 10 records on 2026-12-15, replacing the dead ir.amd.com/rss/news_rss.aspx guess."),
+    Source("avgo_pr", "Broadcom investor news (company-published)", "https://investors.broadcom.com/rss/news-releases.xml", "PRIMARY",
+           tier="WIRE", owner="AVGO",
+           purpose="AVGO's own press releases, from the feed listed on its investor RSS page; measured HTTP 200 with 10 records "
+                   "on 2026-12-15, replacing the 403/404 /rss/news guess."),
+    Source("eia_tie", "US Energy Information Administration / Today in Energy", "https://www.eia.gov/rss/todayinenergy.xml", "PRIMARY",
+           scope="MARKET_WIDE", tier="WIRE", accept="*/*",
+           purpose="Official energy supply, refinery, inventory and price analysis. The origin answers HTTP 406 to the narrower "
+                   "feed Accept header and 200 to Accept: */* (urllib's own default), which is content negotiation with the "
+                   "publisher's stated format list, not an access control; measured 18 records on 2026-12-15."),
     Source("telegram_walter", "Telegram @WalterBloomberg", "https://t.me/s/WalterBloomberg", "SOCIAL", "telegram", tier="AGGREGATOR",
            purpose="Fast headline reposts; a channel name is not verification."),
     Source("telegram_watcherguru", "Telegram @watcherguru", "https://t.me/s/watcherguru", "SOCIAL", "telegram", tier="AGGREGATOR",
@@ -139,17 +157,19 @@ DISABLED = {
     "nasdaq_halts": "Disabled: measured 2026-12-14, https://www.nasdaqtrader.com/Trader.aspx?Symbol=NVDA returns HTTP 200 but serves a "
                     "'Page Not Available' notice; the halts/resumptions page has been removed and no replacement public endpoint was "
                     "verified, so no trading-halt coverage is claimed and no alternate route is probed.",
-    "eia": "Disabled: measured 2026-12-14, the EIA Today in Energy feed returned HTTP 406 and the press-room feed returned HTTP 404. "
-           "The exact probed URLs were never persisted, so the 2026-12-14 re-probe could not reproduce the same evidence and EIA was "
-           "left disabled rather than re-tested against an invented endpoint. The EIA open-data API requires a free registered key, "
-           "which stays an optional owner configuration; no energy coverage is claimed.",
-    "amd_ir": "Disabled: measured 2026-12-14, https://ir.amd.com/rss/news_rss.aspx returned HTTP 404; AMD coverage comes from its SEC "
-              "EDGAR filings (edgar_amd) instead, and no invented IR feed URL is registered.",
-    "tsmc_pr": "Disabled: https://pr.tsmc.com/english/rss returned HTTP 403 behind a Cloudflare challenge page on the 2026-12-14 "
-               "first probe and HTTP 404 on the same-day re-probe. Neither is an open feed and no challenge is bypassed; TSMC "
-               "coverage comes from edgar_tsm (Form 6-K) instead.",
-    "avgo_ir": "Disabled: https://investors.broadcom.com/rss/news returned HTTP 403 (Access Denied) on the 2026-12-14 first probe "
-               "and HTTP 404 on the same-day re-probe; Broadcom coverage comes from edgar_avgo instead.",
+    "eia": "Superseded on 2026-12-15 by the registered eia_tie feed. The 2026-12-14 HTTP 406 was content negotiation, not a block: "
+           "the same official https://www.eia.gov/rss/todayinenergy.xml answers HTTP 200 with 18 records when the request does not "
+           "name a narrower Accept value. The EIA open-data API key remains an optional owner configuration.",
+    "amd_ir": "Superseded on 2026-12-15 by the registered amd_pr feed. https://ir.amd.com/rss/news_rss.aspx was a guessed path and "
+              "returns HTTP 404; the RSS link AMD publishes on its own press-release page works.",
+    "tsmc_pr": "Disabled: no public feed exists for measurement. pr.tsmc.com advertises no RSS link on its newsroom or latest-news "
+               "pages, and /english/rss, /english/rss/latest-news, /feed, /rss.xml, investor.tsmc.com/english/rss and "
+               "www.tsmc.com/english/rss all returned HTTP 404 on 2026-12-15 (one request each, no path enumeration past that). "
+               "TSMC coverage therefore comes from edgar_tsm (Form 6-K, including its monthly revenue reports), which is the "
+               "company's own primary filing; no scraping of an RSS-less page and no proxy in front of the Cloudflare-protected "
+               "press site is attempted.",
+    "avgo_ir": "Superseded on 2026-12-15 by the registered avgo_pr feed. https://investors.broadcom.com/rss/news returned 403 then "
+               "404 because it is not the real path; Broadcom lists /rss/news-releases.xml on its own RSS page.",
 }
 ALIASES = {
     "NVDA": ("nvidia",), "TSLA": ("tesla",), "AAPL": ("apple",), "MSFT": ("microsoft",),
@@ -229,7 +249,7 @@ def fetch(source: Source, cache: dict | None = None, *, sleep=time.sleep) -> byt
     # The UA+Accept pair is load-bearing: bls.gov's Akamai edge answers 403 to the bare "CatalystRadar/1.0"
     # agent but 200 to this exact request, measured 2026-12-14 from this machine and from the cloud sandbox.
     headers = {"User-Agent": source.user_agent or DEFAULT_USER_AGENT,
-               "Accept": "application/json" if source.parser == "edgar" else DEFAULT_ACCEPT}
+               "Accept": "application/json" if source.parser == "edgar" else (source.accept or DEFAULT_ACCEPT)}
     entry = (cache or {}).get(source.url) or {}
     if entry.get("etag"):
         headers["If-None-Match"] = entry["etag"]

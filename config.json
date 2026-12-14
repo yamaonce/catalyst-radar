@@ -25,6 +25,7 @@
     "bls_cpi",
     "bls_ppi",
     "boe",
+    "bea",
     "fdic",
     "yahoo_finance",
     "cnbc",
@@ -38,11 +39,15 @@
     "tesla_ir",
     "amazon_news",
     "meta_newsroom",
+    "google_blog",
     "telegram_financialjuice",
     "telegram_watcherguru",
     "telegram_solearlytrending",
     "msft_news",
     "eth_blog",
+    "amd_pr",
+    "avgo_pr",
+    "eia_tie",
     "edgar_nvda",
     "edgar_tsla",
     "edgar_aapl",
@@ -57,11 +62,9 @@
     "manual_ingestion"
   ],
   "disabled_source_reasons": {
-    "bea": "Disabled after 2026-12-07 live check: HTTP 406; no access bypass attempted. Re-probed with one request and still HTTP 406.",
     "telegram_walter": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown. Re-probed with one request: HTTP 200 HTML, still no public message records.",
     "telegram_livesquaw": "Disabled after 2026-12-07 live check: public preview returned no message records; coverage unknown. Re-probed with one request: HTTP 200 HTML, still no public message records.",
-    "google_blog": "Disabled after the 2026-12-13 access probe: HTTP 200 but the body is an HTML page rather than a feed, so 0 records parse; no Alphabet feed coverage is claimed. Re-probed with one request: still HTML answering as a feed URL, 0 records parse.",
-    "coinbase_blog": "Disabled after the 2026-12-13 access probe: the feed URL redirects to an HTML blog page, so 0 records parse; no access bypass attempted. Re-probed with one request: still HTML, 0 records parse."
+    "coinbase_blog": "Disabled after the 2026-12-13 access probe: the feed URL redirects to an HTML blog page, so 0 records parse; no access bypass attempted. Re-probed 2026-12-15: the blog advertises no RSS link, and the guessed /blog/rss.xml answered HTTP 403, which is not probed around. COIN primary coverage remains via edgar_coin."
   },
   "lookback_hours": 48,
   "max_feed_age_minutes": 90,

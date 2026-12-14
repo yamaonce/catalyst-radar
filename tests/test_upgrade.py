@@ -366,6 +366,33 @@ class DirectionReadTests(unittest.TestCase):
         result = render.render_feed(feed, Path(self.enterContext(tempfile.TemporaryDirectory())),
                                     render_options={"engine": "pillow"})
         self.assertIn("DIRECTION · MIXED", visible_text(result))
+
+    def test_the_verdict_row_sits_inside_each_card(self):
+        card = {"direction": "NEGATIVE", "tickers": ["$NVDA"], "headline": "head", "impact": "why",
+                "source": "CNBC · 10 Dec 21:00 SGT", "badge": None, "accent": None,
+                "direction_line": render._direction_statement("NEGATIVE", social=False)}
+        markup = web.sheet_html([card], {"is_fixture": False, "up": 0, "down": 1, "denominator": 1,
+                                         "summary_line": "1 new event", "notes": [], "stamp": [""], "footer": [""]})
+        self.assertIn('<span class="lb">DIRECTION</span><b style="color:#F43F5E">▼ BEARISH — '
+                      'a classification rule matched the captured claim; not a forecast</b>', markup)
+        hostile = dict(card, direction_line='</b><script>alert(1)</script>')
+        escaped = web.sheet_html([hostile], {"is_fixture": False, "up": 0, "down": 1, "denominator": 1,
+                                             "summary_line": "", "notes": [], "stamp": [""], "footer": [""]})
+        self.assertNotIn("<script>", escaped)
+        self.assertIn("&lt;/b&gt;&lt;script&gt;", escaped)
+        self.assertIn("● WATCH — the captured claim does not support a price direction",
+                      render._direction_statement("UNKNOWN", social=False))
+        self.assertIn("classified, not verified", render._direction_statement("POSITIVE", social=True))
+
+    def test_the_pillow_card_row_names_the_basis_not_a_forecast(self):
+        feed = fixture(3)
+        feed["briefing"] = synthesis(feed, (0, 1))
+        result = render.render_feed(feed, Path(self.enterContext(tempfile.TemporaryDirectory())),
+                                    render_options={"engine": "pillow"})
+        text = " ".join(visible_text(result).split())
+        self.assertIn("MIXED — a classification rule matched the captured claim; not a forecast", text)
+        roles = [block["role"] for block in result["pages"][0]["blocks"]]
+        self.assertIn("briefing_direction", roles)
         self.assertIn("BEARISH", Path(result["report_path"]).read_text(encoding="utf-8"))
 
 

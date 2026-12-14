@@ -228,22 +228,24 @@ class EngineSelectionTests(unittest.TestCase):
         self.assertNotIn("STILL UNKNOWN", markup)
 
     @unittest.skipIf(web.browser_path() is None, "no local headless browser binary")
-    def test_real_browser_produces_one_retina_page_within_bounds(self):
+    def test_real_browser_pages_are_retina_and_within_bounds(self):
         result = self.render(fixture(9), render_options={"engine": "auto", "cards": 5})
         self.assertEqual(result["renderer"]["engine"], "headless-chrome")
         self.assertEqual(result["renderer"]["cards"], 5)
-        self.assertEqual(len(result["pages"]), 1)
-        page = result["pages"][0]
-        self.assertEqual(page["width"], model.PAGE_WIDTH)
-        self.assertTrue(model.PAGE_MIN_HEIGHT <= page["height"] <= model.PAGE_MAX_HEIGHT)
+        self.assertGreaterEqual(len(result["pages"]), 1)
+        for index, page in enumerate(result["pages"], 1):
+            self.assertEqual(page["width"], model.PAGE_WIDTH)
+            self.assertTrue(model.PAGE_MIN_HEIGHT <= page["height"] <= model.PAGE_MAX_HEIGHT)
+            expected = "catalyst_infographic.png" if index == 1 else f"catalyst_infographic_p{index}.png"
+            self.assertEqual(Path(page["path"]).name, expected)
+            self.assertEqual(hashlib.sha256(Path(page["path"]).read_bytes()).hexdigest(), page["sha256"])
+            with Image.open(page["path"]) as image:
+                self.assertEqual(image.size, (page["width"], page["height"]))
         self.assertFalse(result["renderer"]["sheet"]["clipping_detected"])
         self.assertEqual(result["renderer"]["sheet"]["css_width"], 540)
         self.assertEqual(result["renderer"]["sheet"]["scale"], 2)
-        self.assertEqual(Path(page["path"]).name, "catalyst_infographic.png")
-        self.assertEqual(hashlib.sha256(Path(page["path"]).read_bytes()).hexdigest(), page["sha256"])
-        with Image.open(page["path"]) as image:
-            self.assertEqual(image.size, (page["width"], page["height"]))
-        self.assertEqual(Path(result["renderer"]["sheet"]["markup"]).read_text(encoding="utf-8").count('class="card"'), 5)
+        self.assertEqual(len(result["renderer"]["entries"]), 5)
+        self.assertEqual(sum(entry["kind"] is None for entry in result["renderer"]["entries"]), 5)
 
     @unittest.skipIf(web.browser_path() is None, "no local headless browser binary")
     def test_browser_engine_still_writes_the_full_audit_report(self):

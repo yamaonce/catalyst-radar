@@ -128,6 +128,10 @@ def _card_html(card: dict) -> str:
     parts = ['<article class="card" style="border-left-color:' + accent + '">',
              '<div class="row">' + pills + badge + '<span class="src">' + escape(card["source"]) + "</span></div>",
              '<h2 class="hl">' + escape(card["headline"]) + "</h2>"]
+    if card.get("direction_line"):
+        colour = ACCENT.get(card.get("direction"), ACCENT["UNKNOWN"])
+        parts.append('<p class="im"><span class="lb">DIRECTION</span><b style="color:' + colour + '">'
+                     + escape(card["direction_line"]) + "</b></p>")
     for key, label in SECTIONS:
         value = card.get(key)
         if isinstance(value, str) and value.strip():

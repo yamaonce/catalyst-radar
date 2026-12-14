@@ -280,12 +280,16 @@ class BriefingTests(unittest.TestCase):
                         why_it_matters="Short consequence.", watch_next="Short checkpoint.", uncertainty="Short caveat.")
             feed["briefing"]["items"].append(item)
         result = self.render(feed)
-        self.assertEqual(len(result["pages"]), 2)
+        self.assertEqual(len(result["pages"]), 3)
+        seen = set()
         for page in result["pages"]:
             self.assertLess(page["height"], model.PAGE_MAX_HEIGHT)
             titles = [b for b in page["blocks"] if b["role"] == "briefing_title"]
             self.assertLessEqual(len(titles), 3)
-            self.assertEqual(len({b["briefing_id"] for b in page["blocks"] if b.get("briefing_id")}), len(titles))
+            page_ids = {b["briefing_id"] for b in page["blocks"] if b.get("briefing_id")}
+            self.assertEqual(len(page_ids & {b["briefing_id"] for b in titles if b.get("briefing_id")}), len(titles))
+            self.assertFalse(page_ids - seen - {b["briefing_id"] for b in titles if b.get("briefing_id")})
+            seen |= page_ids
         self.assertEqual(len(all_blocks(result, "briefing_title")), 6)
         self.assert_briefing_geometry(result)
 

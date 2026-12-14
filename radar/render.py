@@ -486,9 +486,14 @@ def _briefing_card(layout, item, alerts, marks):
 
     rows = [{"kind": "chips", "rows": chips, "gap": 0, "height": len(chips) * (CHIP_H + 8) - 8},
             text_row("briefing_title", layout.text(item["title"], inner, CARD_TYPE["title"], "bold", "text"), CARD_GAPS["title"])]
+    if state == "WATCH":
+        direction_text = f"{marker} {direction_label} — the captured claim does not support a price direction"
+    else:
+        direction_text = f"{marker} {direction_label} — {_direction_basis(social)}; not a forecast"
+    rows.append(text_row("briefing_direction", layout.text(direction_text, inner, CARD_TYPE["fact"], "regular", direction_color),
+                         CARD_GAPS["fact_first"]))
     for index, fact in enumerate(item["facts"]):
-        gap = CARD_GAPS["fact_first"] if index == 0 else CARD_GAPS["fact"]
-        rows.append(text_row("briefing_fact", layout.text(fact["text"], inner, CARD_TYPE["fact"], "regular", "slate"), gap))
+        rows.append(text_row("briefing_fact", layout.text(fact["text"], inner, CARD_TYPE["fact"], "regular", "slate"), CARD_GAPS["fact"]))
     for index, (label, key, color) in enumerate((("briefing_context", "why_it_matters", "accent"),
                                                  ("briefing_watch", "watch_next", "accent"),
                                                  ("briefing_uncertainty", "uncertainty", "social"))):
@@ -977,6 +982,21 @@ def _card_source(alerts: dict, ids: list[str]) -> str:
     return f"{publisher} · {_time(newest, model.SGT, False)} SGT" if newest else publisher
 
 
+def _direction_basis(social: bool) -> str:
+    """What a card's bullish/bearish statement actually rests on, stated inside the card."""
+    return "the captured post was classified, not verified" if social else "a classification rule matched the captured claim"
+
+
+def _direction_statement(direction: str, social: bool) -> str:
+    if direction == "POSITIVE":
+        return f"▲ BULLISH — {_direction_basis(social)}; not a forecast"
+    if direction == "NEGATIVE":
+        return f"▼ BEARISH — {_direction_basis(social)}; not a forecast"
+    if direction == "MIXED":
+        return f"◆ MIXED — {_direction_basis(social)}; not a forecast"
+    return "● WATCH — the captured claim does not support a price direction"
+
+
 def _card_badge(alerts: dict, ids: list[str], social: bool) -> tuple[str, str | None, str | None]:
     """Return the badge direction plus an explicit badge and accent override for social cards."""
     direction = _card_direction(alerts, ids)
@@ -1081,6 +1101,7 @@ def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list
             drafts.append({"briefing_id": "B-" + model.digest(item)[:10].upper(), "priority": item["priority"],
                            "story_ids": ids, "inferred_tickers": inferred, "social": social,
                            "tickers": pills, "direction": direction, "badge": badge, "accent": accent,
+                           "direction_line": _direction_statement(direction, social),
                            "headline": item["title"], "impact": item["why_it_matters"],
                            "source": _card_source(alerts, ids),
                            "watch_next": item["watch_next"], "uncertainty": item["uncertainty"],
@@ -1099,6 +1120,7 @@ def _web_cards(feed: dict, limits: dict, maximum: int) -> tuple[list[dict], list
                 drafts.append({"briefing_id": "S-" + alert["story_id"][:10].upper(), "priority": "LEAD" if key in {"positive", "negative"} else "WATCH",
                                "story_ids": ids, "inferred_tickers": inferred, "social": social,
                                "tickers": pills, "direction": direction, "badge": badge, "accent": accent,
+                               "direction_line": _direction_statement(direction, social),
                                "headline": alert["headline"],
                                "impact": impact, "source": _card_source(alerts, ids),
                                "watch_next": None, "uncertainty": None,

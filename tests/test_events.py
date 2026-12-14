@@ -2,6 +2,7 @@ import copy
 import unittest
 
 from radar import events, model
+from radar.model import FeedError
 
 from .test_render import LABEL, fixture
 
@@ -212,6 +213,26 @@ class TickerAccuracyTests(unittest.TestCase):
         self.assertEqual(event["indirect_symbols"], ["AMD"])
         self.assertEqual(event["relationship"], "INDIRECT")
         self.assertIn("does not name AMD", event["relationship_basis"])
+
+    def test_an_exposed_symbol_validates_as_indirect_but_never_as_direct(self):
+        # Measured live on 2026-12-14: an exposure-derived indirect tag is legitimate, so the
+        # validator must accept it, while a ticker the capture never names must stay rejected.
+        alert = story("friction", "US chip export controls tighten again")
+        alert["topic_exposure"] = {"china_tech_friction": {
+            "symbols": ["AMD"], "evidence": "US chip export controls",
+            "explanation": "Possible indirect exposure only; the capture does not name AMD.",
+            "reference": "topic-exposure-v1"}}
+        feed = feed_of([alert])
+        block, _ = events.build(feed, {}, {}, NOW)
+        feed["events"] = block
+        model.validate_events(block, feed)
+        block["events"][0]["symbols"] = ["AMD"]
+        with self.assertRaisesRegex(FeedError, "EVENT_SYMBOL_NOT_CAPTURED"):
+            model.validate_events(block, feed)
+        block["events"][0]["symbols"] = []
+        block["events"][0]["indirect_symbols"] = ["INVENTED"]
+        with self.assertRaisesRegex(FeedError, "EVENT_INDIRECT_SYMBOL_NOT_CAPTURED"):
+            model.validate_events(block, feed)
 
     def test_a_company_own_feed_tags_that_company_directly(self):
         alert = story("ownfeed", "A quarterly results release from the company newsroom",

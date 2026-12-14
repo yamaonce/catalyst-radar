@@ -174,6 +174,7 @@ def main(argv=None) -> int:
             command.add_argument("--as-of", help="Explicit ISO assessment time for reproducible rendering; publisher still checks the actual clock")
     for name in ("collect", "briefing-input", "validate", "doctor", "sources", "events", "telegram-check", "setup-telegram", "schedule"):
         commands.add_parser(name)
+    commands.add_parser("promo", help="Promoter-channel pressure read from the current capture: what a shill channel pushes and its risk markers, never a token recommendation")
     loop = commands.add_parser("loop", help="Bounded foreground loop, not an installed background schedule")
     loop.add_argument("--interval-minutes", type=int, default=30)
     loop.add_argument("--runs", type=int, default=48)
@@ -256,6 +257,23 @@ def main(argv=None) -> int:
                                           "article_count": event.get("article_count"), "age_minutes": event.get("age_minutes"),
                                           "symbols": event.get("symbols"), "indirect_symbols": event.get("indirect_symbols"),
                                           "what_changed": event.get("what_changed")} for event in block.get("events", [])]}, indent=2))
+        elif args.command == "promo":
+            feed = validate_feed(read_json(root / "data" / "catalyst_feed.json"))
+            blocks = feed.get("promoter_channels") or []
+            if not blocks:
+                print(json.dumps({"status": "NO_PROMOTER_CAPTURE",
+                                  "note": "No promoter-channel post in this capture. Run collect; the registered "
+                                          "promoter channels are read with the other sources."}, indent=2))
+            for block in blocks:
+                print(json.dumps({key: value for key, value in block.items() if key != "tokens"}, indent=2))
+                for row in block.get("tokens") or []:
+                    print("  %-12s %2s posts  cap %s  liq %s  holders %s  bundle %s%%  %s" % (
+                        row["token"], row["posts"], row.get("claimed_market_cap") or "—",
+                        row.get("claimed_liquidity") or "—", row.get("claimed_holders") or "—",
+                        row.get("claimed_bundle_concentration_pct") if row.get("claimed_bundle_concentration_pct") is not None else "—",
+                        row.get("security_flag") or "security not stated"))
+                for note in block.get("notes") or []:
+                    print("  note: " + note)
         elif args.command == "doctor":
             from .web import browser_path
             config = load_config(root)

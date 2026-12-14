@@ -776,6 +776,62 @@ def _time_inventory(value, path="feed"):
     return result
 
 
+def _money(value) -> str:
+    if value is None:
+        return "—"
+    for threshold, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        if value >= threshold:
+            return "$%s%s" % ("%g" % round(value / threshold, 1), suffix)
+    return "$%d" % value
+
+
+def _promo_markdown(blocks: list[dict]) -> list[str]:
+    parts = []
+    for block in blocks:
+        forms, span = block.get("forms") or {}, (block.get("window") or {}).get("span_minutes")
+        caps, security = block.get("claimed_market_cap_range") or {}, block.get("security_flags") or {}
+        parts.append("## Promoter-channel pressure — %s\n" % block["channel"])
+        parts.append("Captured from a channel that advertises its own paid signal service. Every figure below is the "
+                     "channel's own claim copied from its posts, never independently measured, and this radar cannot "
+                     "confirm the tokens exist, are liquid or traded at the stated values. This is promotional-pressure "
+                     "monitoring, not a list of tokens to buy: no entry point, target or recommendation is stated or "
+                     "implied, and these posts are excluded from event cards, ticker pills and the directional mix.\n")
+        parts.append("- %s posts%s · %s distinct tokens · %s\n" % (
+            block["parsed_posts"], (" across %s minutes (%s/hour)" % (span, block["posts_per_hour"])) if span else "",
+            block["distinct_tokens"], " · ".join("%s %s" % (count, form.lower().replace("_", " "))
+                                                 for form, count in sorted(forms.items()))))
+        parts.append("- %s of %s posts carry entry-signal language · %s advertise the paid tier\n" % (
+            block["entry_language_posts"], block["parsed_posts"], block["upsell_posts"]))
+        if caps:
+            parts.append("- claimed market caps %s–%s · security flags on new listings: %s warning, %s claimed clean, "
+                         "%s unstated\n" % (_money(caps["min"]), _money(caps["max"]), security.get("warning", 0),
+                                            security.get("claimed_clean", 0), security.get("unstated", 0)))
+        bundles = [row["claimed_bundle_concentration_pct"] for row in block["tokens"]
+                   if row.get("claimed_bundle_concentration_pct") is not None]
+        if bundles:
+            parts.append("- highest claimed bundle concentration %s%% of supply (a few wallets holding most of a "
+                         "new token is a standard rug/dump marker, not proof of one)\n" % max(bundles))
+        parts.append("- watchlist overlap: %s\n" % (", ".join(block["watchlist_overlap"])
+                                                    if block["watchlist_overlap"] else "none of these tokens is on the watchlist"))
+        if block["tokens"]:
+            rows = ["| Token | Posts | Claimed cap | Claimed liq | Holders | Bundle % | Security |",
+                    "|---|---|---|---|---|---|---|"]
+            for row in block["tokens"]:
+                rows.append("| %s | %s | %s | %s | %s | %s | %s |" % (
+                    row["token"], row["posts"], _money(row.get("claimed_market_cap")),
+                    _money(row.get("claimed_liquidity")), row.get("claimed_holders") or "—",
+                    row.get("claimed_bundle_concentration_pct") if row.get("claimed_bundle_concentration_pct") is not None else "—",
+                    {"WARNING": "⚠️ claimed risky", "CLAIMED_CLEAN": "✅ claimed clean"}.get(
+                        row.get("security_flag") or "", "not stated")))
+            parts.append("\n" + "\n".join(rows) + "\n")
+        if block.get("tokens_truncated"):
+            parts.append("\n%s further promoted tokens are in the capture archive below.\n" % block["tokens_truncated"])
+        if block.get("unparsed_posts"):
+            parts.append("\n%s captured posts matched no known promoter post shape and are kept unanalysed in the "
+                         "archive; that is an analysis limit, not evidence they were clean.\n" % block["unparsed_posts"])
+    return parts
+
+
 def _report(feed, selected, mix, fonts, limits, displayed, omitted):
     parts = ["# Market Catalyst Radar\n", "Information only. No recommendations, orders, price targets or probability forecast.\n",
              model.direction_read(feed)["text"] + "\n",
@@ -843,6 +899,8 @@ def _report(feed, selected, mix, fonts, limits, displayed, omitted):
                       "Each claim keeps its carrier and names exactly which evidence is absent. Repetition does not confirm it.\n"])
         parts.extend(["- %s — %s · %s\n" % (row["headline"], row["source"], events_by_id[row["event_id"]]["confirmation_note"])
                       for row in unverified])
+    if feed.get("promoter_channels"):
+        parts.extend(_promo_markdown(feed["promoter_channels"]))
     parts.extend(["## Captures not suitable for a standalone briefing\n", _json(exclusions),
                   "These records remain in the complete capture archive below; exclusion does not mean that no news occurred.\n"])
     parts.extend([

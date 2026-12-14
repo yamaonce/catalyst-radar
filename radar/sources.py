@@ -33,6 +33,7 @@ class Source:
     window_limited: str = "Feed exposes only its most recent items; older releases are not retrievable here."
     purpose: str = ""
     user_agent: str | None = None
+    promoter: bool = False
 
 
 CREDIBILITY_TIERS = {
@@ -108,6 +109,11 @@ _BASE_SOURCES = (
            purpose="Fast headline reposts; a channel name is not verification."),
     Source("telegram_financialjuice", "Telegram @FinancialJuice", "https://t.me/s/FinancialJuice", "SOCIAL", "telegram", tier="AGGREGATOR",
            purpose="Fast headline reposts; a channel name is not verification."),
+    Source("telegram_solearlytrending", "Telegram @solearlytrending (Solana Early Trending)",
+           "https://t.me/s/solearlytrending", "SOCIAL", "telegram", tier="RUMOR", promoter=True,
+           purpose="Token-promotion channel pushing new micro-cap Solana listings and its own paid signal service. "
+                   "Public preview measured HTTP 200 with 20 posts on 2026-12-14. Analysed as promotional pressure "
+                   "under promoter-channel-v1: never an event card, ticker pill or recommendation."),
     Source("telegram_livesquaw", "Telegram @livesquaw", "https://t.me/s/livesquaw", "SOCIAL", "telegram", tier="AGGREGATOR",
            purpose="Fast headline reposts; a channel name is not verification."),
     Source("manual_ingestion", "Owner-submitted material", "", "NEWS", parser="manual", tier="AGGREGATOR",
@@ -206,6 +212,11 @@ DEFAULT_USER_AGENT = "CatalystRadar/1.0 (information-only public-feed reader)"
 DEFAULT_ACCEPT = "application/rss+xml, application/atom+xml, text/html, application/xml;q=0.9"
 RETRY_STATUS = {429, 500, 502, 503, 504}
 RETRY_DELAY_SECONDS = 2.0
+# Measured 2026-12-14: federalreserve.gov's edge answers a conditional GET (If-None-Match from
+# its own stored ETag) with HTTP 404 while the identical unconditional URL returns 200 RSS.
+# Such a refusal says nothing about the resource, so the validators are dropped and the URL is
+# refetched plainly once instead of the source being recorded as failed.
+CONDITIONAL_REFUSAL = {404, 406, 410}
 
 
 def fetch(source: Source, cache: dict | None = None, *, sleep=time.sleep) -> bytes:
@@ -222,6 +233,8 @@ def fetch(source: Source, cache: dict | None = None, *, sleep=time.sleep) -> byt
     if entry.get("last_modified"):
         headers["If-Modified-Since"] = entry["last_modified"]
     attempt = 0
+    conditional = bool(entry.get("etag") or entry.get("last_modified"))
+    refetched = False
     while True:
         request = urllib.request.Request(source.url, headers=headers)
         try:
@@ -236,6 +249,11 @@ def fetch(source: Source, cache: dict | None = None, *, sleep=time.sleep) -> byt
                 raise OriginDenied(error.code, marker)
             if error.code == 304:
                 raise SourceNotModified()
+            if conditional and not refetched and error.code in CONDITIONAL_REFUSAL:
+                headers = {key: value for key, value in headers.items()
+                           if key not in ("If-None-Match", "If-Modified-Since")}
+                conditional, refetched = False, True
+                continue
             # One bounded retry on transient transport trouble; an origin denial is never retried.
             if error.code in RETRY_STATUS and attempt == 0:
                 retry_after = error.headers.get("Retry-After") if error.headers else None
@@ -742,6 +760,11 @@ def normalize(record: dict, source: Source, captured: str, watchlist: list[str],
     }
     result.update(classify(record["headline"], symbols))
     result.update(briefing_metadata(record, watchlist))
+    if source.promoter:
+        from . import promo as _promo
+        result["selection"]["kind"] = "TOKEN_PROMOTION"
+        result["selection"]["evidence"] = _promo.markers(record["headline"] + "\n" + record["summary"])
+        result["selection"]["reference"] = "promoter-channel-v1"
     if record.get("form"):
         result["filing_form"] = record["form"]
         if record.get("items"):
@@ -929,6 +952,8 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
         from . import content
         access_summary = content.enrich(unique, config, root)
     extract.annotate_all(unique)
+    from . import promo
+    promo_blocks = promo.digest(unique, config["watchlist"], {entry.id: entry.url for entry in SOURCES.values()})
     feed = {"schema_version": 1, "mode": "INFORMATION_ONLY", "is_fixture": False,
             "feed_id": digest({"raw": sorted(raw_ids), "start": iso(start), "end": captured})[:24], "generated_at": captured,
             "coverage": {"start": iso(start), "end": captured, "completeness": "BOUNDED_SAMPLE" if ok else "UNKNOWN",
@@ -947,14 +972,17 @@ def collect(root: Path, config: dict, *, fetcher=fetch, now: datetime | None = N
                             "Selection: market-study promotions last, direct headline symbols or known market-wide scope first, reported news before commentary, then publication recency, primary provenance and stable story ID.",
                             "News and social selection prefer distinct company/topic groups before filling remaining slots; this is display diversity, not proof of duplicate origins.",
                             "Topic context is a deterministic plain-English explanation with matched evidence and uncertainty notes, not verification or a directional prediction. No calibrated score or forecast.",
-                            "Briefing selection excludes teaser-only, title-only, truncated, oversized and promotional market-study captures; all remain in the report with exclusion reasons. Selected captured headline/summary text is not clipped in images.",
+                            "Briefing selection excludes teaser-only, title-only, truncated, oversized, promotional market-study and token-promotion captures; all remain in the report with exclusion reasons. Selected captured headline/summary text is not clipped in images.",
                             "No social baseline is collected; mentions are not spikes, trends or early signals.",
+                            "Promoter-channel captures (promoter-channel-v1) are advertising for the channel's own paid signal service: they never become event cards, ticker pills or directional counts. Their aggregated figures are the channel's self-reported claims, never independently measured, and the analysis describes promotional pressure rather than recommending any token.",
                             "Exact-origin grouping does not prove that differently worded stories are independent.",
                             "Article follow-through is bounded and best-effort: each story carries an access level (FULL_TEXT, PREVIEW_ONLY, HEADLINE_ONLY, FAILED) and no detailed summary is ever generated from a headline alone.",
                             "Fact extraction copies passages from the captured text; values that are not stated stay missing and are never estimated, and prior readings are never labelled consensus.",
                             "Market context, when present, is optional provider-aggregated crypto price data with its own delay; it is never total market volume and never a recommendation."]}
     if access_summary is not None:
         feed["content_access"] = access_summary
+    if promo_blocks:
+        feed["promoter_channels"] = promo_blocks
     if live:
         from . import market
         feed["market_context"] = market.snapshot(config, now)

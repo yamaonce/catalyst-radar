@@ -278,7 +278,11 @@ def build(feed: dict, config: dict, history: dict, now) -> tuple[dict, dict]:
     known = dict((history or {}).get("events") or {})
     index = dict((history or {}).get("index") or {})
     built, snapshots = [], {}
-    for entry in group(feed["alerts"], options_):
+    # Promoter-channel posts are advertising, not developments: they never enter the event
+    # history, so a channel's repeated "up 5X" posts cannot crowd real news out of it.
+    grouped = [alert for alert in feed["alerts"]
+               if (alert.get("selection") or {}).get("kind") != "TOKEN_PROMOTION"]
+    for entry in group(grouped, options_):
         members = [member["alert"] for member in entry["members"]]
         lead = _lead(members)
         signature_ = entry["representative"]["signature"]
@@ -381,7 +385,8 @@ def build(feed: dict, config: dict, history: dict, now) -> tuple[dict, dict]:
                                  item["event_id"]))
     visible = [event for event in built if event["display_state"] != "SUPPRESSED"]
     counts = {
-        "events": len(built), "article_mentions": len(feed["alerts"]),
+        "events": len(built), "article_mentions": len(grouped),
+        "promoter_posts_excluded": len(feed["alerts"]) - len(grouped),
         "visible_events": len(visible),
         "new_events": sum(event["display_state"] == "NEW_EVENT" for event in built),
         "meaningful_updates": sum(event["display_state"] == "MEANINGFUL_UPDATE" for event in built),

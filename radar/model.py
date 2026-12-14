@@ -111,6 +111,8 @@ def briefing_copy(alert: dict) -> dict:
     reason = None
     if alert.get("selection", {}).get("kind") == "MARKET_STUDY":
         reason = "PROMOTIONAL_MARKET_STUDY"
+    elif alert.get("selection", {}).get("kind") == "TOKEN_PROMOTION":
+        reason = "PROMOTIONAL_TOKEN_CHANNEL"
     elif re.search(r"^(?:here['’]s (?:why|how)|here is (?:why|how)|(?:click|read|learn|find out|discover)\b)", summary, re.I):
         reason = "SOURCE_TEASER"
     elif len(summary.split()) <= 35 and re.search(r"\b(?:raises? a question|some (?:helpful )?advice|here['’]s what (?:to know|it means))\b", summary, re.I) and not re.search(r'[:"“”]|\d', summary):
@@ -128,7 +130,7 @@ def briefing_copy(alert: dict) -> dict:
 
 def ranked(alerts: list[dict]) -> list[dict]:
     return sorted(alerts, key=lambda a: (
-        a.get("selection", {}).get("kind") == "MARKET_STUDY",
+        a.get("selection", {}).get("kind") in {"MARKET_STUDY", "TOKEN_PROMOTION"},
         not bool(a.get("selection", {}).get("headline_symbols", a["symbols"])) and a.get("scope") != "MARKET_WIDE",
         a.get("selection", {}).get("kind") == "COMMENTARY",
         -(timestamp(a["published_at"]).timestamp() if a["published_at"] else 0),
@@ -225,7 +227,9 @@ def validate_events(block: dict, feed: dict) -> dict:
                 "publisher_edits", "unchanged", "background", "suppressed", "unverified_claims", "direct_watchlist"):
         _require(type(counts.get(key)) is int and counts[key] >= 0, "INVALID_EVENT_COUNT_" + key.upper())
     _require(counts["events"] == len(events), "EVENT_COUNT_MISMATCH")
-    _require(counts["article_mentions"] == len(feed["alerts"]), "EVENT_MENTION_COUNT_MISMATCH")
+    excluded = counts.get("promoter_posts_excluded", 0)
+    _require(type(excluded) is int and excluded >= 0, "INVALID_EVENT_COUNT_PROMOTER_POSTS_EXCLUDED")
+    _require(counts["article_mentions"] == len(feed["alerts"]) - excluded, "EVENT_MENTION_COUNT_MISMATCH")
     _require(isinstance(block.get("summary_line"), str) and bool(block["summary_line"].strip()), "EVENT_SUMMARY_REQUIRED")
     seen, claimed = set(), set()
     for event in events:
@@ -252,8 +256,10 @@ def validate_events(block: dict, feed: dict) -> dict:
         _require(event["potential_impact"] == lead["potential_impact"], "EVENT_IMPACT_NOT_CAPTURED")
         _require(event["section"] == section(lead), "EVENT_SECTION_MISMATCH")
         allowed = {symbol for key in story_ids for symbol in alerts[key]["symbols"]}
+        exposed = {symbol for key in story_ids for entry in (alerts[key].get("topic_exposure") or {}).values()
+                   for symbol in entry.get("symbols") or []}
         _require(isinstance(event.get("symbols"), list) and all(symbol in allowed for symbol in event["symbols"]), "EVENT_SYMBOL_NOT_CAPTURED")
-        _require(isinstance(event.get("indirect_symbols"), list) and all(symbol in allowed for symbol in event["indirect_symbols"]), "EVENT_INDIRECT_SYMBOL_NOT_CAPTURED")
+        _require(isinstance(event.get("indirect_symbols"), list) and all(symbol in allowed | exposed for symbol in event["indirect_symbols"]), "EVENT_INDIRECT_SYMBOL_NOT_CAPTURED")
         _require(not set(event["symbols"]) & set(event["indirect_symbols"]), "EVENT_SYMBOL_BOTH_DIRECT_AND_INDIRECT")
         _require(isinstance(event.get("topics"), list) and all(isinstance(tag, str) and tag for tag in event["topics"]), "INVALID_EVENT_TOPICS")
         _require(type(event.get("independent_confirmation")) is bool and event["independent_confirmation"] is False, "EVENT_CONFIRMATION_NOT_ESTABLISHED")
@@ -352,7 +358,7 @@ def validate_feed(feed: dict) -> dict:
                 _require(isinstance(context["uncertainty"], str) and bool(context["uncertainty"].strip()), "INVALID_CONTEXT_UNCERTAINTY")
         if "selection" in alert:
             selection = alert["selection"]
-            _require(isinstance(selection, dict) and selection.get("kind") in {"MARKET_STUDY", "COMMENTARY", "REPORTED_NEWS"}, "INVALID_SELECTION_EVIDENCE")
+            _require(isinstance(selection, dict) and selection.get("kind") in {"MARKET_STUDY", "COMMENTARY", "REPORTED_NEWS", "TOKEN_PROMOTION"}, "INVALID_SELECTION_EVIDENCE")
             _require(isinstance(selection.get("headline_symbols"), list) and all(isinstance(s, str) and s in alert["symbols"] for s in selection["headline_symbols"]), "INVALID_HEADLINE_SYMBOLS")
             _require(isinstance(selection.get("reference"), str) and bool(selection["reference"]), "SELECTION_REFERENCE_REQUIRED")
             _require(isinstance(selection.get("evidence"), list) and all(isinstance(e, str) and bool(e) and e in evidence_text for e in selection["evidence"]), "INVALID_SELECTION_EVIDENCE")
@@ -431,6 +437,31 @@ def validate_feed(feed: dict) -> dict:
     if access is not None:
         _require(isinstance(access, dict) and isinstance(access.get("levels"), dict)
                  and all(type(value) is int and value >= 0 for value in access["levels"].values()), "INVALID_CONTENT_ACCESS")
+    channels = feed.get("promoter_channels")
+    if channels is not None:
+        _require(isinstance(channels, list), "INVALID_PROMOTER_CHANNELS")
+        for block in channels:
+            _require(isinstance(block, dict), "INVALID_PROMOTER_CHANNEL")
+            for key in ("source_id", "channel", "url", "reference"):
+                _require(isinstance(block.get(key), str) and bool(block[key]), "PROMOTER_FIELD_REQUIRED")
+            _require(block["reference"] == "promoter-channel-v1", "UNSUPPORTED_PROMOTER_REFERENCE")
+            counts = [block.get(key) for key in ("captured_posts", "parsed_posts", "unparsed_posts")]
+            _require(all(type(value) is int and value >= 0 for value in counts)
+                     and counts[1] + counts[2] == counts[0], "INVALID_PROMOTER_POST_COUNTS")
+            promoted = [alert for alert in feed.get("alerts", ())
+                        if alert.get("source_id") == block["source_id"]
+                        and (alert.get("selection") or {}).get("kind") == "TOKEN_PROMOTION"]
+            _require(len(promoted) == counts[0], "PROMOTER_CAPTURE_COUNT_MISMATCH")
+            rows = block.get("tokens")
+            _require(isinstance(rows, list) and type(block.get("distinct_tokens")) is int
+                     and len(rows) + block.get("tokens_truncated", 0) == block["distinct_tokens"],
+                     "INVALID_PROMOTER_TOKEN_ROWS")
+            for row in rows:
+                _require(isinstance(row, dict) and isinstance(row.get("token"), str) and bool(row["token"])
+                         and type(row.get("posts")) is int and row["posts"] > 0, "INVALID_PROMOTER_TOKEN_ROW")
+            _require(isinstance(block.get("notes"), list)
+                     and any("not a list of tokens to buy" in note for note in block["notes"]),
+                     "PROMOTER_NOT_RECOMMENDATION_NOTE_REQUIRED")
     if "events" in feed:
         validate_events(feed["events"], feed)
     if "briefing" in feed:

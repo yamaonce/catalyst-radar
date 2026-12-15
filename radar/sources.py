@@ -342,6 +342,85 @@ def parse_date(value: str | None) -> str | None:
             return None
 
 
+PUBLISHED_FIELDS = ("published", "published_at", "pubDate", "publishedOn", "dc:date", "date")
+UPDATED_FIELDS = ("updated", "modified", "updated_at", "lastBuildDate")
+TIME_MARK = re.compile(r"(?:^|\s|T)\d{1,2}:\d{2}")
+ZONE_MARK = re.compile(r"(?:Z|[+-]\d{2}:?\d{2}|\b(?:GMT|UTC|UT|EST|EDT|CST|CDT|MST|MDT|PST|PDT)\b)\s*$")
+DAY_ONLY = re.compile(r"(?:\w{3,9},\s+)?(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})")
+MONTHS = {name: index for index, name in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), start=1)}
+
+def parse_time(value: str) -> tuple[str | None, bool]:
+    """Return the aware instant plus whether the source only stated a calendar day.
+
+    A date with no clock time is real information and used to be thrown away as unparsable. It is now
+    kept as that day at 00:00 UTC and labelled DATE_ONLY / timezone NOT_STATED, so the card can say
+    "date only" instead of pretending the story had no publication time at all.
+    """
+    if not value:
+        return None, False
+    aware = parse_date(value)
+    if aware:
+        return aware, False
+    try:
+        naive = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            naive = datetime.fromisoformat(value)
+        except (AttributeError, TypeError, ValueError):
+            day = DAY_ONLY.fullmatch(value.strip())
+            if not day or MONTHS.get(day.group(2).title()) is None:
+                return None, False
+            naive = datetime(int(day.group(3)), MONTHS[day.group(2).title()], int(day.group(1)))
+    if naive.tzinfo is not None:
+        return iso(naive), False
+    # A stated day with no clock time is kept as that day; a naive timestamp with a clock time is read
+    # as UTC and carries timezone NOT_STATED so the card cannot present it as an exact local minute.
+    return iso(naive.replace(tzinfo=timezone.utc)), not TIME_MARK.search(value)
+
+
+def stamps(raw: dict, *, published_basis: str, updated_basis: str) -> dict:
+    """Keep the publisher's own two times apart, and say how precisely each was stated.
+
+    ``updated`` is not a publication time. An Atom feed that carries only ``updated`` used to have
+    that value silently copied into ``published_at``, which made an edited story look freshly
+    published; it is still the best available stand-in, so it is carried with a basis that names it.
+    """
+
+    def resolve(names, basis):
+        for name in names:
+            value = (raw.get(name) or "").strip()
+            date, day_only = parse_time(value)
+            if not date:
+                continue
+            return {"at": date, "basis": basis + ":" + name,
+                    "precision": "DATE_ONLY" if day_only else ("MINUTE" if TIME_MARK.search(value) else "DATE_ONLY"),
+                    "timezone": "STATED" if not day_only and ZONE_MARK.search(value) else "NOT_STATED"}
+        return None
+
+    stated = resolve(published_basis and PUBLISHED_FIELDS, published_basis)
+    revision = resolve(UPDATED_FIELDS, updated_basis)
+    if stated is None and revision is not None:
+        stated = {"at": revision["at"], "basis": revision["basis"] + "_AS_PUBLISHED_STAND_IN",
+                  "precision": revision["precision"], "timezone": revision["timezone"]}
+    return {"published_at": (stated or {}).get("at"), "published_at_basis": (stated or {}).get("basis", "NOT_STATED"),
+            "published_at_precision": (stated or {}).get("precision", "NOT_STATED"),
+            "published_at_timezone": (stated or {}).get("timezone", "NOT_STATED"),
+            "publisher_updated_at": (revision or {}).get("at"),
+            "publisher_updated_basis": (revision or {}).get("basis", "NOT_STATED")}
+
+def stamp_value(value: str | None, basis: str) -> dict:
+    """One source-provided time, labelled with where it came from and how precisely it was stated."""
+    text = (value or "").strip()
+    date, day_only = parse_time(text)
+    if not date:
+        return {"published_at": None, "published_at_basis": "NOT_STATED", "published_at_precision": "NOT_STATED",
+                "published_at_timezone": "NOT_STATED"}
+    return {"published_at": date, "published_at_basis": basis + (":day_only" if day_only else ""),
+            "published_at_precision": "DATE_ONLY" if day_only else "MINUTE",
+            "published_at_timezone": "STATED" if not day_only and ZONE_MARK.search(text) else "NOT_STATED"}
+
+
 def parse_rss(payload: bytes) -> list[dict]:
     if b"<!DOCTYPE" in payload.upper() or b"<!ENTITY" in payload.upper():
         raise SourceError("XML_ENTITY_DECLARATION_REFUSED")
@@ -382,7 +461,7 @@ def parse_rss(payload: bytes) -> list[dict]:
         full_text = title + ("\n\n" + body if body and body != title else "")
         records.append({"key": key or "text:" + digest(full_text), "headline": title or body,
                         "full_text": full_text, "summary": body or title,
-                        "source_url": link, "published_at": parse_date(fields.get("pubDate") or fields.get("published") or fields.get("updated") or fields.get("date")),
+                        "source_url": link, **stamps(fields, published_basis="RSS", updated_basis="RSS"),
                         "origin_ref": link or key or "text:" + digest(full_text)})
     return records
 
@@ -407,7 +486,7 @@ class TelegramPreview(HTMLParser):
             if self.current and "tgme_widget_message_text" in attrs.get("class", "").split():
                 self.text_depth = self.depth
         if self.current and tag == "time" and attrs.get("datetime"):
-            self.current["published_at"] = parse_date(attrs["datetime"])
+            self.current.update(stamp_value(attrs["datetime"], "TELEGRAM_MESSAGE_TIME"))
         if self.text_depth and tag in {"script", "style"}:
             self.hidden += 1
         if self.text_depth and tag in {"br", "p", "div", "li", "section", "article", "tr", "td", "th", "h1", "h2", "h3"}:
@@ -443,6 +522,9 @@ class TelegramPreview(HTMLParser):
                 url = "https://t.me/" + key
                 self.records.append({"key": key, "headline": " ".join(text.split()), "summary": " ".join(text.split()),
                                      "full_text": text, "source_url": url, "published_at": self.current["published_at"],
+                                     "published_at_basis": self.current.get("published_at_basis", "NOT_STATED"),
+                                     "published_at_precision": self.current.get("published_at_precision", "NOT_STATED"),
+                                     "published_at_timezone": self.current.get("published_at_timezone", "NOT_STATED"),
                                      "origin_ref": self.current.get("origin_ref", url)})
             else:
                 self.records.append({"invalid": "NO_TEXT_MEDIA_ONLY"})
@@ -462,8 +544,8 @@ EDGAR_FORMS = {"8-K", "8-K/A", "6-K", "6-K/A", "10-Q", "10-Q/A", "10-K", "10-K/A
 EARNINGS_ITEMS = "2.02"
 
 
-def _edgar_published(filing_date, acceptance) -> str | None:
-    """EDGAR publishes acceptanceDateTime in US Eastern without an offset; make it aware honestly."""
+def _edgar_stamps(filing_date, acceptance) -> dict:
+    """Acceptance time and filing day are different claims; EDGAR gives both and states neither zone."""
     if acceptance:
         try:
             naive = datetime.fromisoformat(str(acceptance))
@@ -477,10 +559,15 @@ def _edgar_published(filing_date, acceptance) -> str | None:
                 except Exception:
                     # Fixed-offset fallback: US daylight time runs roughly mid-March to early November.
                     naive = naive.replace(tzinfo=timezone(timedelta(hours=-4 if 3 < naive.month < 11 else -5)))
-            return iso(naive)
+            return {"published_at": iso(naive), "published_at_basis": "EDGAR_ACCEPTANCE_DATETIME",
+                    "published_at_precision": "MINUTE", "published_at_timezone": "ASSUMED_US_EASTERN"}
     if filing_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(filing_date)):
-        return iso(datetime.fromisoformat(str(filing_date)).replace(tzinfo=timezone.utc))
-    return None
+        # A filing day is a day, not a minute: midnight UTC is only a sortable stand-in, so it is labelled.
+        return {"published_at": iso(datetime.fromisoformat(str(filing_date)).replace(tzinfo=timezone.utc)),
+                "published_at_basis": "EDGAR_FILING_DATE", "published_at_precision": "DATE_ONLY",
+                "published_at_timezone": "NOT_STATED"}
+    return {"published_at": None, "published_at_basis": "NOT_STATED", "published_at_precision": "NOT_STATED",
+            "published_at_timezone": "NOT_STATED"}
 
 
 def parse_edgar(payload: bytes) -> list[dict]:
@@ -522,7 +609,7 @@ def parse_edgar(payload: bytes) -> list[dict]:
                         "headline": headline[:400], "summary": headline[:400],
                         "full_text": headline + "\n\n" + "\n".join(lines),
                         "source_url": url,
-                        "published_at": _edgar_published(column("filingDate"), column("acceptanceDateTime")),
+                        **_edgar_stamps(column("filingDate"), column("acceptanceDateTime")),
                         "origin_ref": url or ("edgar:" + accession + ":" + form),
                         "form": form, "items": items})
     return records
@@ -553,7 +640,8 @@ def manual_records(root: Path) -> list[dict]:
         records.append({"key": str(data.get("id") or path.stem), "headline": title,
                         "summary": title if not text else " ".join(text.split())[:2000],
                         "full_text": body, "source_url": url,
-                        "published_at": parse_date(data.get("published_at")),
+                        **stamp_value(data.get("published_at") if isinstance(data.get("published_at"), str) else None,
+                                      "OWNER_SUPPLIED"),
                         "origin_ref": url or ("manual:" + str(data.get("id") or path.stem)),
                         "publisher_hint": data.get("publisher") if isinstance(data.get("publisher"), str) and data["publisher"].strip() else None,
                         "manual_access": {"kind": kind, "note": data.get("access_note")}})
@@ -650,10 +738,18 @@ def _named_in_headline(headline: str, symbols: list[str]) -> list[re.Pattern]:
 
 
 def classify(headline: str, symbols: list[str]) -> dict:
-    base = {"potential_impact": "UNKNOWN", "impact_explanation": "The captured claim does not support a reliable price-direction assessment.",
-            "classification": {"method": "NONE", "reference": None, "evidence": []}}
+    # Two UNKNOWNs are different facts and are kept apart: a headline that matches no event rule was
+    # never put through an assessment, while a hedged or negated claim was assessed and refused one.
+    # Counting the second kind as "unassessed" would let the unassessed tally shrink without any
+    # classification actually happening.
+    unassessed = {"potential_impact": "UNKNOWN", "analysis_state": "NOT_ANALYSED",
+                  "impact_explanation": "No registered event rule matched the captured claim, so no direction was assessed.",
+                  "classification": {"method": "NONE", "reference": None, "evidence": []}}
+    assessed_empty = {"potential_impact": "UNKNOWN", "analysis_state": "INSUFFICIENT_EVIDENCE",
+                      "impact_explanation": "The captured claim does not support a reliable price-direction assessment.",
+                      "classification": {"method": "NONE", "reference": None, "evidence": []}}
     if re.search(HEDGE, headline, re.I):
-        return base
+        return assessed_empty
     # A company named only in the summary does not make the headline a company event.
     patterns = _named_in_headline(headline, symbols)
     rules = EVENT_RULES if patterns else MACRO_RULES
@@ -666,9 +762,13 @@ def classify(headline: str, symbols: list[str]) -> dict:
             continue
         hits.append((name, impact, match.group(), explanation))
     if not hits:
-        return base
+        return unassessed
     directions = {hit[1] for hit in hits}
-    return {"potential_impact": directions.pop() if len(directions) == 1 else "MIXED",
+    impact = directions.pop() if len(directions) == 1 else "MIXED"
+    return {"potential_impact": impact,
+            # Analysis completion is its own dimension: matching a rule as neutral or mixed is not the
+            # same position as having assessed nothing, and neither one is a missing data point.
+            "analysis_state": {"MIXED": "MIXED", "NEUTRAL": "NEUTRAL"}.get(impact, "DIRECTIONAL"),
             "impact_explanation": " ".join(dict.fromkeys(hit[3] for hit in hits)),
             "classification": {"method": "RULE", "reference": CLASSIFICATION_REFERENCE + "/" + "+".join(hit[0] for hit in hits),
                                "evidence": [hit[2] for hit in hits]}}
@@ -798,6 +898,13 @@ def normalize(record: dict, source: Source, captured: str, watchlist: list[str],
         "publisher": publisher_name(record, source), "discovery_channel": source.name,
         "source_id": source.id, "source_type": source.kind, "source_url": record["source_url"],
         "published_at": record["published_at"], "first_observed_at": first,
+        # Each time is stored with the claim it rests on: which field it came from, whether the source
+        # stated a clock time and a zone, and whether a publisher revision was ever stated at all.
+        "published_at_basis": record.get("published_at_basis") or "NOT_STATED",
+        "published_at_precision": record.get("published_at_precision") or "NOT_STATED",
+        "published_at_timezone": record.get("published_at_timezone") or "NOT_STATED",
+        "publisher_updated_at": record.get("publisher_updated_at"),
+        "publisher_updated_basis": record.get("publisher_updated_basis") or "NOT_STATED",
         "provenance": {"PRIMARY": "PRIMARY_SOURCE", "NEWS": "NEWS_REPORT", "SOCIAL": "SOCIAL_RUMOUR"}[source.kind],
         "verification_state": "PROVENANCE_CHECKED" if source.kind == "PRIMARY" else "UNCHECKED",
         "verification_refs": [source.url] if source.kind == "PRIMARY" else [],
@@ -862,6 +969,10 @@ def deduplicate(alerts: list[dict]) -> list[dict]:
             groups[key] = copy.deepcopy(alert)
         groups[key]["members"] = members
         groups[key]["first_observed_at"] = first
+        # The earliest observation and any stated publisher revision survive whichever copy leads the group.
+        revisions = [stamp for stamp in (groups[key].get("publisher_updated_at"), alert.get("publisher_updated_at")) if stamp]
+        if revisions:
+            groups[key]["publisher_updated_at"] = max(revisions)
         groups[key]["dedup_evidence"] = "Same declared canonical origin; captures retained, not independent confirmations."
     return sorted(groups.values(), key=lambda a: a["story_id"])
 

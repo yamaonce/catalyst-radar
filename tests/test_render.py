@@ -549,5 +549,47 @@ class RenderTests(unittest.TestCase):
             self.assertLessEqual(line[2], 354)
 
 
+class SheetFooterTests(unittest.TestCase):
+    def feed(self):
+        feed = fixture(2)
+        feed["collection"]["sources"].append({"name": "CoinDesk", "status": "FAILED", "reason": "HTTP_403",
+                                              "last_success_at": STAMP, "attempted_at": STAMP,
+                                              "records_scanned": 0})
+        feed["events"] = {"counts": {"cards_withheld": 1}}
+        return feed
+
+    def cards(self):
+        return [{"tickers": ["$NVDA"], "scope_tags": ["MARKET-WIDE"], "topics": {}}]
+
+    def test_the_footer_stamps_the_brief_id_and_legend_once(self):
+        feed = self.feed()
+        footer = render._web_meta(feed, model.story_mix(feed), self.cards(), [])["footer"]
+        self.assertIn("INFORMATION ONLY — NOT INVESTMENT ADVICE · BRIEF RENDER-T", footer[0])
+        self.assertEqual(sum("NOT INVESTMENT ADVICE" in line for line in footer), 1)
+        self.assertIn("$TICKER names a company in the headline · MARKET-WIDE and #TAG are topic labels, not tickers", footer)
+
+    def test_the_footer_names_unread_sources_with_their_last_successful_read(self):
+        feed = self.feed()
+        footer = "\n".join(render._web_meta(feed, model.story_mix(feed), self.cards(), [])["footer"])
+        self.assertIn("1/2 sources read · 1 failed", footer)
+        self.assertIn("CoinDesk (HTTP_403 · last ok 07 Dec 2026 22:00 SGT)", footer)
+        self.assertIn("1 card withheld by the evidence gate", footer)
+        self.assertNotIn("Fixture source (OK", footer)
+
+    def test_a_source_that_never_succeeded_does_not_claim_a_read_time(self):
+        feed = self.feed()
+        feed["collection"]["sources"][-1]["last_success_at"] = None
+        footer = "\n".join(render._web_meta(feed, model.story_mix(feed), [], [])["footer"])
+        self.assertIn("CoinDesk (HTTP_403 · never succeeded)", footer)
+
+    def test_a_denied_origin_is_reported_as_blocked_not_failed(self):
+        feed = self.feed()
+        feed["collection"]["sources"][-1].update(status="DENIED_BY_ORIGIN", reason="HTTP_403_ORIGIN_DENIAL")
+        footer = "\n".join(render._web_meta(feed, model.story_mix(feed), [], [])["footer"])
+        self.assertIn("1/2 sources read · 1 blocked by source", footer)
+        self.assertNotIn("failed", footer)
+        self.assertIn("CoinDesk (HTTP_403_ORIGIN_DENIAL", footer)
+
+
 if __name__ == "__main__":
     unittest.main()

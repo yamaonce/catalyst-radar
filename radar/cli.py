@@ -45,7 +45,7 @@ def load_config(root: Path) -> dict:
     if any(type(render[key]) is not int for key in render if key != "engine"):
         raise FeedError("INVALID_RENDER_CONFIGURATION")
     events_config = config.get("events", {})
-    if not isinstance(events_config, dict) or set(events_config) - {"max_cards", "background_cards", "group_min_overlap", "group_corroborated_overlap", "group_strict_overlap", "group_max_hours", "history_days", "windows_minutes", "currency_hours", "fresh_rank_minutes", "direction_min_classified", "direction_min_share_pct", "rank_weights", "material_gate"}:
+    if not isinstance(events_config, dict) or set(events_config) - {"max_cards", "background_cards", "group_min_overlap", "group_corroborated_overlap", "group_strict_overlap", "group_max_hours", "history_days", "windows_minutes", "currency_hours", "fresh_rank_minutes", "direction_min_classified", "direction_min_share_pct", "rank_weights", "material_gate", "novelty_hours"}:
         raise FeedError("INVALID_EVENTS_CONFIGURATION")
     content_config = config.get("content", {})
     if not isinstance(content_config, dict) or set(content_config) - {"enabled", "max_stories", "timeout_seconds", "full_text_chars", "preview_chars"}:

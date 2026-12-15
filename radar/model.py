@@ -8,6 +8,12 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 IMPACTS = {"POSITIVE", "NEGATIVE", "MIXED", "NEUTRAL", "UNKNOWN"}
+# Analysis completion is a dimension of its own, kept apart from the direction it refused to name.
+ANALYSIS_STATES = {"NOT_ANALYSED", "INSUFFICIENT_EVIDENCE", "MIXED", "NEUTRAL", "DIRECTIONAL"}
+FIGURE_KINDS = {"MONEY", "PERCENT", "PERCENTAGE_POINT", "BASIS_POINT", "COUNT", "DURATION", "DATE",
+                "MULTIPLE", "RANGE", "APPROXIMATE"}
+FIGURE_PRECISIONS = {"STATED", "BOUNDED", "YEAR_STATED", "YEAR_NOT_STATED"}
+FIGURE_STATES = {"STATED_AS_FACT", "ATTRIBUTED_CLAIM", "FORWARD_CLAIM"}
 COLLECTION_STATES = {"OK", "PARTIAL", "FAILED", "UNKNOWN"}
 SOURCE_STATES = {"OK", "FAILED", "DISABLED", "DENIED_BY_ORIGIN", "UNKNOWN"}
 # Neither of these is evidence that the scan broke: one is owner configuration, the other is the
@@ -84,14 +90,23 @@ def direction_counts(feed: dict) -> dict:
     it names conflicting evidence, not a direction. Social posts are counted apart because their
     classification says the post was classified, not that the claim is true.
     """
-    counts = {"bullish": 0, "bearish": 0, "mixed": 0, "neutral": 0, "unassessed": 0, "social": 0}
+    counts = {"bullish": 0, "bearish": 0, "mixed": 0, "neutral": 0, "unassessed": 0,
+              "insufficient_evidence": 0, "social": 0}
     for alert in feed.get("alerts", ()):
         if section(alert) == "social":
             counts["social"] += 1
             continue
-        counts[{"POSITIVE": "bullish", "NEGATIVE": "bearish", "MIXED": "mixed",
-                "NEUTRAL": "neutral"}.get(alert["potential_impact"], "unassessed")] += 1
-    counts["news"] = counts["bullish"] + counts["bearish"] + counts["mixed"] + counts["neutral"] + counts["unassessed"]
+        impact = alert["potential_impact"]
+        if impact in {"POSITIVE", "NEGATIVE", "MIXED", "NEUTRAL"}:
+            counts[{"POSITIVE": "bullish", "NEGATIVE": "bearish", "MIXED": "mixed", "NEUTRAL": "neutral"}[impact]] += 1
+        # A hedged claim that was assessed and refused a direction is a different fact from a headline
+        # no rule ever matched; the second must not be relabelled as coverage just to shrink a tally.
+        elif alert.get("analysis_state") == "INSUFFICIENT_EVIDENCE":
+            counts["insufficient_evidence"] += 1
+        else:
+            counts["unassessed"] += 1
+    counts["news"] = (counts["bullish"] + counts["bearish"] + counts["mixed"] + counts["neutral"]
+                      + counts["unassessed"] + counts["insufficient_evidence"])
     counts["classified"] = counts["bullish"] + counts["bearish"]
     return counts
 
@@ -110,8 +125,10 @@ def direction_read(feed: dict, up: str = "▲", down: str = "▼") -> dict:
     floor = options.get("direction_min_classified", DEFAULT_DIRECTION_MIN_CLASSIFIED)
     share = options.get("direction_min_share_pct", DEFAULT_DIRECTION_MIN_SHARE_PCT)
     total, directional = counts["news"], counts["classified"]
+    unassessed = counts["unassessed"] + counts["insufficient_evidence"]
+    detail = f"{counts['unassessed']} unassessed, {counts['insufficient_evidence']} assessed without a direction"
     body = (f"{counts['bullish']} BULLISH {up} · {counts['bearish']} BEARISH {down}"
-            f" · {counts['mixed']} MIXED · {counts['neutral']} NEUTRAL · {counts['unassessed']} UNASSESSED of {total} non-social")
+            f" · {counts['mixed']} MIXED · {counts['neutral']} NEUTRAL · {unassessed} UNASSESSED ({detail}) of {total} non-social")
     if not directional:
         return {"text": f"DIRECTION · INCONCLUSIVE · {body} · no story carries a one-way classification,"
                         " which is quiet coverage, not a bearish signal",
@@ -262,13 +279,23 @@ def validate_events(block: dict, feed: dict) -> dict:
     for key in ("events", "article_mentions", "visible_events", "new_events", "meaningful_updates",
                 "publisher_edits", "unchanged", "background", "suppressed", "unverified_claims", "direct_watchlist",
                 "new_developments", "material_updates", "commentary_held_back", "opinion_or_question",
-                "outlet_repeats_only"):
+                "outlet_repeats_only", "newly_discovered", "cards_withheld"):
         _require(type(counts.get(key)) is int and counts[key] >= 0, "INVALID_EVENT_COUNT_" + key.upper())
     _require(counts["events"] == len(events), "EVENT_COUNT_MISMATCH")
     excluded = counts.get("promoter_posts_excluded", 0)
     _require(type(excluded) is int and excluded >= 0, "INVALID_EVENT_COUNT_PROMOTER_POSTS_EXCLUDED")
     _require(counts["article_mentions"] == len(feed["alerts"]) - excluded, "EVENT_MENTION_COUNT_MISMATCH")
     _require(isinstance(block.get("summary_line"), str) and bool(block["summary_line"].strip()), "EVENT_SUMMARY_REQUIRED")
+    withheld = block.get("withheld")
+    _require(isinstance(withheld, list), "EVENT_WITHHELD_LIST_REQUIRED")
+    _require(type(counts.get("cards_withheld")) is int and counts["cards_withheld"] == len(withheld), "EVENT_WITHHELD_COUNT_MISMATCH")
+    withheld_ids = set()
+    for entry in withheld:
+        _require(isinstance(entry, dict) and isinstance(entry.get("event_id"), str) and bool(entry["event_id"])
+                 and isinstance(entry.get("headline"), str) and bool(entry["headline"].strip())
+                 and isinstance(entry.get("reasons"), list) and entry["reasons"]
+                 and all(isinstance(reason, str) and reason.strip() for reason in entry["reasons"]), "INVALID_EVENT_WITHHOLDAL")
+        withheld_ids.add(entry["event_id"])
     seen, claimed = set(), set()
     for event in events:
         _require(isinstance(event, dict), "INVALID_EVENT")
@@ -306,8 +333,15 @@ def validate_events(block: dict, feed: dict) -> dict:
         _require(event.get("change_kind") in {"FIRST_CAPTURE", "FIGURE_ADDED", "NEW_DOCUMENT", "CLAIM_CORRECTED",
                                              "INCIDENT_RESOLVED", "GUIDANCE_CHANGED", "PRIMARY_SOURCE_ADDED",
                                              "OUTLET_REPEAT", "WORDING_ONLY", "NO_MATERIAL_UPDATE"}, "INVALID_EVENT_CHANGE_KIND")
-        _require(event.get("development_state") in {"NEW_DEVELOPMENT", "UPDATE", "MINOR_EDIT", "BACKGROUND", "REPEAT",
-                                                    "COMMENTARY", "QUESTION", "CLAIM"}, "INVALID_EVENT_DEVELOPMENT_STATE")
+        _require(event.get("development_state") in {"NEW_DEVELOPMENT", "UPDATE", "NEWLY_DISCOVERED", "MINOR_EDIT",
+                                                    "BACKGROUND", "REPEAT", "COMMENTARY", "QUESTION", "CLAIM"},
+                 "INVALID_EVENT_DEVELOPMENT_STATE")
+        # Discovery is never allowed to read as novelty: a capture first seen here outside the novelty
+        # window must carry the state that says so, plus the note that explains it.
+        if event.get("newly_discovered"):
+            _require(event["development_state"] != "NEW_DEVELOPMENT", "EVENT_DISCOVERY_PRESENTED_AS_NOVELTY")
+        if event["development_state"] == "NEWLY_DISCOVERED":
+            _require(event.get("newly_discovered") is True, "EVENT_NOVELTY_STATE_WITHOUT_DISCOVERY")
         for field in ("reader_status", "status_basis"):
             _require(isinstance(event.get(field), str) and bool(event[field].strip()), "EVENT_TEXT_REQUIRED_" + field.upper())
         outlets = event.get("outlets")
@@ -315,7 +349,12 @@ def validate_events(block: dict, feed: dict) -> dict:
                  and type(outlets.get("outlet_count")) is int and outlets["outlet_count"] == len(set(outlets["outlets"]))
                  and outlets.get("origin_state") in {"STATED", "MIXED", "NOT_STATED"}
                  and isinstance(outlets.get("tag"), str) and bool(outlets["tag"])
-                 and outlets.get("reference") == "provenance-chain-v1", "INVALID_EVENT_OUTLETS")
+                 and outlets.get("reference") == "outlet-tally-v2"
+                 and type(outlets.get("reports_captured")) is int and outlets["reports_captured"] >= 1
+                 and outlets.get("independence_state") in {"ESTABLISHED", "SINGLE_NAMED_ORIGIN", "UNKNOWN"}
+                 and (outlets.get("independent_origins") is None or type(outlets.get("independent_origins")) is int)
+                 and outlets.get("origin_captured") in {"YES", "NO", "NOT_STATED"}
+                 and isinstance(outlets.get("collection_feeds"), list) and outlets["collection_feeds"], "INVALID_EVENT_OUTLETS")
         note = event.get("confirmation_note", "")
         # The card tag and the evidence note may not disagree: both are checked against one tally.
         _require(str(outlets["outlet_count"]) in note or outlets["outlet_count"] == 1 and "Single captured outlet" in note,
@@ -326,7 +365,8 @@ def validate_events(block: dict, feed: dict) -> dict:
         figure_pool = "\n".join(filter(None, (event["headline"], event["summary"])))
         for fact in figures:
             _require(isinstance(fact, dict) and isinstance(fact.get("value"), str) and bool(fact["value"])
-                     and isinstance(fact.get("kind"), str) and bool(fact["kind"])
+                     and fact.get("kind") in FIGURE_KINDS and fact.get("precision") in FIGURE_PRECISIONS
+                     and fact.get("state") in FIGURE_STATES
                      and isinstance(fact.get("attribution"), str) and bool(fact["attribution"])
                      and isinstance(fact.get("passage"), str) and fact["value"] in fact["passage"], "INVALID_EVENT_FIGURE")
         if figures:
@@ -335,11 +375,17 @@ def validate_events(block: dict, feed: dict) -> dict:
         else:
             _require("no concrete figure appears" in note, "EVENT_NOTE_FIGURE_ABSENT")
         research = event.get("research")
-        _require(isinstance(research, dict) and research.get("reference") == "research-fields-v1"
+        _require(isinstance(research, dict) and research.get("reference") == "research-fields-v2"
                  and all(isinstance(research.get(key), str) and bool(research[key].strip())
                          for key in ("new_fact", "affected", "mechanism", "materiality_gap", "next_check")), "INVALID_EVENT_RESEARCH")
+        # Claim-level binding: each visible row names the stored record it was read out of, so a title
+        # from one article can never deliver an unknown or a mechanism borrowed from another.
+        _require(research.get("new_fact_story_id") == event.get("lead_story_id")
+                 and research["new_fact_story_id"] in story_ids, "EVENT_FACT_STORY_NOT_BOUND")
+        _require(isinstance(research.get("mechanism_story_ids"), list)
+                 and set(research["mechanism_story_ids"]) <= set(story_ids), "EVENT_MECHANISM_STORY_NOT_BOUND")
         rank = event.get("materiality")
-        _require(isinstance(rank, dict) and rank.get("reference") == "materiality-rank-v1"
+        _require(isinstance(rank, dict) and rank.get("reference") == "materiality-rank-v2"
                  and type(rank.get("score")) is int and rank["score"] >= 0
                  and isinstance(rank.get("criteria"), list) and len(rank["criteria"]) == 6
                  and all(isinstance(row, dict) and isinstance(row.get("code"), str) and type(row.get("met")) is bool
@@ -366,8 +412,39 @@ def validate_events(block: dict, feed: dict) -> dict:
         for field in ("published_at", "earliest_published_at", "event_time"):
             if event.get(field) is not None:
                 timestamp(event[field])
-        for field in ("first_observed_at", "last_update_at", "assessed_at"):
+        for field in ("first_observed_at", "last_update_at", "record_changed_at", "assessed_at"):
             timestamp(event.get(field))
+        # A publisher revision is only ever an explicit one; the publication time may not stand in for it,
+        # because that is what made every card claim an update that nobody stated.
+        if event.get("publisher_updated_at") is not None:
+            timestamp(event["publisher_updated_at"])
+            _require(isinstance(event.get("publisher_updated_basis"), str)
+                     and event["publisher_updated_basis"] != "NOT_STATED", "EVENT_PUBLISHER_UPDATE_BASIS_REQUIRED")
+            # A stated update time earlier than the publication time is a real feed shape (draft
+            # timestamp versus publish time), not a corruption: it must be disclosed, not refused.
+            if event["publisher_updated_at"] < event.get("published_at", event["publisher_updated_at"]):
+                _require("PUBLISHER_UPDATE_BEFORE_PUBLICATION" in (event.get("time_flags") or []),
+                         "EVENT_PUBLISHER_UPDATE_ORDER_NOT_DISCLOSED")
+        basis = event.get("published_at_basis")
+        _require(isinstance(basis, str) and bool(basis.strip()), "EVENT_PUBLICATION_BASIS_REQUIRED")
+        _require(isinstance(event.get("published_at"), str) == (basis != "NOT_STATED"), "EVENT_PUBLICATION_BASIS_ORPHANED")
+        _require(event.get("published_at_precision") in {"MINUTE", "DATE_ONLY", "UNSPECIFIED", "NOT_STATED"},
+                 "EVENT_PUBLICATION_PRECISION_INVALID")
+        _require(event.get("published_at_timezone") in {"STATED", "NOT_STATED", "SOURCE_UNSPECIFIED", "ASSUMED_US_EASTERN"},
+                 "EVENT_PUBLICATION_TIMEZONE_INVALID")
+        _require(event.get("included_in_brief_at") is None or timestamp(event["included_in_brief_at"]),
+                 "INVALID_EVENT_BRIEF_TIME")
+        _require(isinstance(event.get("time_flags"), list)
+                 and all(isinstance(flag, str) and flag.strip() for flag in event["time_flags"]), "INVALID_EVENT_TIME_FLAGS")
+        _require(event.get("analysis_state") in ANALYSIS_STATES, "INVALID_EVENT_ANALYSIS_STATE")
+        _require(event["analysis_state"] == lead.get("analysis_state", "NOT_ANALYSED"), "EVENT_ANALYSIS_STATE_NOT_CAPTURED")
+        review = event.get("card_review")
+        _require(isinstance(review, dict) and review.get("reference") == "card-gate-v1"
+                 and review.get("state") in {"PASS", "WITHHELD"} and isinstance(review.get("reasons"), list)
+                 and all(isinstance(reason, str) and reason.strip() for reason in review["reasons"])
+                 and (review["state"] == "PASS") == (not review["reasons"] or set(review["reasons"]) == {"IMPRECISE_PUBLICATION_TIME"}),
+                 "INVALID_EVENT_CARD_REVIEW")
+        _require((event["event_id"] in withheld_ids) == (review["state"] == "WITHHELD"), "EVENT_WITHHELD_STATE_MISMATCH")
         _require(event.get("event_time") is None or isinstance(event.get("event_time_basis"), str), "EVENT_TIME_BASIS_REQUIRED")
         age = event.get("age_minutes")
         _require(age is None or (type(age) is int and age >= 0), "INVALID_EVENT_AGE")

@@ -75,6 +75,8 @@ body { margin: 0; width: 540px; background: #060D1F; color: #F8FAFC;
 .tk { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px;
   font-weight: 700; letter-spacing: .06em; padding: 3px 7px; border-radius: 6px; color: #7DD3FC;
   background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.34); }
+.sc { font-size: 10px; font-weight: 700; letter-spacing: .1em; padding: 3px 7px; border-radius: 6px;
+  color: #93A7C7; background: #0B1730; border: 1px dashed #2C4A80; }
 .badge { font-size: 11px; font-weight: 800; letter-spacing: .1em; padding: 4px 8px; border-radius: 6px; }
 .src { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px; color: #CBD5E1; letter-spacing: .02em; }
@@ -134,7 +136,10 @@ def _card_html(card: dict) -> str:
                 '<span class="rl-head">' + escape(card["headline"]) + "</span>"
                 '<span class="rl-src">' + escape(card["source"]) + "</span></div>")
     accent = _accent(card)
+    # A cashtag is a claim about a named company; a topic label is a claim about the subject. They are
+    # drawn with different type and a dashed border so a reader cannot mistake one for the other.
     pills = "".join('<span class="tk">' + escape(ticker) + "</span>" for ticker in card["tickers"])
+    pills += "".join('<span class="sc">' + escape(tag) + "</span>" for tag in card.get("scope_tags") or [])
     badge = ('<span class="badge" style="color:' + accent + ";background:" + accent + "1F;border:1px solid "
              + accent + '66">' + escape(card.get("badge") or LABEL[card["direction"]]) + "</span>")
     parts = ['<article class="card" style="border-left-color:' + accent + '">',

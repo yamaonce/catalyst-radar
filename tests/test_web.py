@@ -28,9 +28,10 @@ ALERTS = {
 
 
 class CardAssemblyTests(unittest.TestCase):
-    def test_pills_prefer_directional_names_and_lead_with_macro(self):
-        tickers, inferred = render._card_pills(ALERTS, ["wire", "older", "comment"])
-        self.assertEqual(tickers, ["$MACRO", "$NVDA", "$TSM"])
+    def test_pills_prefer_directional_names_and_market_wide_is_not_a_cashtag(self):
+        tickers, scope, inferred = render._card_pills(ALERTS, ["wire", "older", "comment"])
+        self.assertEqual(tickers, ["$NVDA", "$TSM"])
+        self.assertEqual(scope, ["MARKET-WIDE"])
         self.assertEqual(inferred, [])
 
     def test_topic_derived_symbols_never_become_ticker_pills(self):
@@ -40,15 +41,17 @@ class CardAssemblyTests(unittest.TestCase):
             "symbols": ["AMD"], "evidence": "US chip export controls",
             "explanation": "Possible indirect exposure only; the capture does not name AMD.",
             "reference": "topic-exposure-v1"}}
-        tickers, indirect = render._card_pills({**ALERTS, "exposure": entry}, ["exposure"])
-        self.assertEqual(tickers, ["TRADE"])
+        tickers, scope, indirect = render._card_pills({**ALERTS, "exposure": entry}, ["exposure"])
+        self.assertEqual(tickers, [])
+        self.assertEqual(scope, ["#Trade"])
         self.assertEqual(indirect, ["AMD"])
 
     def test_body_only_mentions_stay_out_of_the_pills(self):
         entry = alert("bodyonly", "CNBC / top news", "NEWS", "WIRE", ["NVDA", "AMD"], "UNKNOWN", None,
                       headline_symbols=["NVDA"])
-        tickers, indirect = render._card_pills({**ALERTS, "bodyonly": entry}, ["bodyonly"])
+        tickers, scope, indirect = render._card_pills({**ALERTS, "bodyonly": entry}, ["bodyonly"])
         self.assertEqual(tickers, ["$NVDA"])
+        self.assertEqual(scope, [])
         self.assertEqual(indirect, ["AMD"])
 
     def test_a_company_own_feed_tags_that_company(self):
@@ -56,8 +59,9 @@ class CardAssemblyTests(unittest.TestCase):
                       headline_symbols=[])
         entry["selection"]["publisher_entity"] = {"symbol": "NVDA", "basis": "Published by the company itself.",
                                                   "reference": "publisher-entity-mapping-v1"}
-        tickers, indirect = render._card_pills({**ALERTS, "ownfeed": entry}, ["ownfeed"])
+        tickers, scope, indirect = render._card_pills({**ALERTS, "ownfeed": entry}, ["ownfeed"])
         self.assertEqual(tickers, ["$NVDA"])
+        self.assertEqual(scope, [])
         self.assertEqual(indirect, [])
 
     def test_wire_source_tag_counts_the_other_wires(self):
@@ -89,6 +93,13 @@ class MarkupTests(unittest.TestCase):
                 "source": "CNBC · 10 Dec 21:00 SGT", "badge": None, "accent": None}
         card.update(overrides)
         return card
+
+    def test_category_labels_never_wear_the_cashtag_treatment(self):
+        markup = web.sheet_html([self.card(tickers=["$NVDA"], scope_tags=["MARKET-WIDE", "#Stablecoins"])], self.meta())
+        self.assertIn('<span class="tk">$NVDA</span>', markup)
+        self.assertIn('<span class="sc">MARKET-WIDE</span>', markup)
+        self.assertIn('<span class="sc">#Stablecoins</span>', markup)
+        self.assertNotIn('<span class="tk">MARKET-WIDE', markup)
 
     def test_captured_markup_is_escaped_and_never_executes(self):
         hostile = self.card(headline='</article><script>alert("x")</script>',

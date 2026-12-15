@@ -113,7 +113,8 @@
     "fresh_rank_minutes": 720,
     "direction_min_classified": 5,
     "direction_min_share_pct": 5,
-    "material_gate": true
+    "material_gate": true,
+    "novelty_hours": 12
   },
   "content": {
     "enabled": true,

@@ -29,22 +29,52 @@ class PublisherAttributionTests(unittest.TestCase):
 
 
 class UnknownNoteTests(unittest.TestCase):
-    def member(self, publisher):
-        return {"source_name": "channel", "publisher": publisher}
+    def member(self, publisher, number=1, origin=None, feed="channel"):
+        return {"story_id": "s%d" % number, "source_name": feed, "publisher": publisher,
+                "credibility": {"tier": "WIRE"},
+                "provenance_chain": {"origin_claimed": origin,
+                                     "origin_state": "STATED" if origin else "NOT_STATED"}}
+
+    def note(self, evidence, members, figures=None):
+        tally = events.outlet_tally(members)
+        return events._unknown_note(evidence, members, figures or [], tally), tally
 
     def test_unverified_claim_names_its_carrier(self):
-        note = events._unknown_note("UNVERIFIED_CLAIM", [self.member("@watcherguru")], True)
+        note, _ = self.note("UNVERIFIED_CLAIM", [self.member("@watcherguru")],
+                            [{"value": "12 times", "kind": "MULTIPLE", "attribution": "UNSTATED"}])
         self.assertIn("@watcherguru", note)
         self.assertIn("no primary document or second report captured", note)
 
     def test_single_outlet_report_names_the_missing_corroboration(self):
-        note = events._unknown_note("MEDIA_REPORT", [self.member("CoinDesk")], False)
-        self.assertIn("Single outlet (CoinDesk)", note)
-        self.assertIn("no concrete figures", note)
+        note, _ = self.note("MEDIA_REPORT", [self.member("CoinDesk")])
+        self.assertIn("Single captured outlet (CoinDesk)", note)
+        self.assertIn("no concrete figure appears anywhere in the capture", note)
 
     def test_primary_source_note_limits_what_it_proves(self):
-        note = events._unknown_note("PRIMARY_SOURCE", [self.member("NVIDIA Newsroom")], True)
-        self.assertIn("not independently verified", note)
+        note, _ = self.note("PRIMARY_SOURCE", [self.member("NVIDIA Newsroom")])
+        self.assertIn("not that the outcome is positive", note)
+
+    def test_a_captured_figure_is_named_instead_of_denied(self):
+        note, _ = self.note("MEDIA_REPORT", [self.member("CNBC")],
+                            [{"value": "12 times", "kind": "MULTIPLE", "attribution": "the company"}])
+        self.assertIn("12 times", note)
+        self.assertIn("credited to the company", note)
+        self.assertNotIn("no concrete figure", note)
+
+    def test_the_tag_and_the_note_always_count_the_same_outlets(self):
+        # The measured defect: one card read "247wallst.com +1" above a note saying
+        # "Single outlet (CNBC)" because the two counts were computed from different records.
+        note, tally = self.note("MEDIA_REPORT", [self.member("247wallst.com", 1, "CNBC"),
+                                                 self.member("CNBC", 2, "CNBC")])
+        self.assertEqual(tally["outlet_count"], 2)
+        self.assertIn("+1", tally["tag"])
+        self.assertIn("2 captured outlets (247wallst.com, CNBC)", note)
+        self.assertIn("credit one origin (CNBC)", note)
+
+    def test_an_unstated_origin_means_outlets_are_not_counted_as_independent(self):
+        note, tally = self.note("MEDIA_REPORT", [self.member("247wallst.com", 1), self.member("MSNBC", 2)])
+        self.assertEqual(tally["origin_state"], "NOT_STATED")
+        self.assertIn("may share one origin", note)
 
 
 class TierRowTests(unittest.TestCase):

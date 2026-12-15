@@ -33,6 +33,11 @@ def fixture(count=1):
             "verification_refs": [], "potential_impact": impact,
             "impact_explanation": "The fixture classification illustrates the supplied claim.",
             "classification": {"method": "RULE", "reference": "fixture-only-v1", "classified_at": STAMP},
+            "provenance_chain": {"page_publisher": "Fixture source", "collected_from": "Fixture source",
+                                 "collected_from_id": "fixture_source", "collected_via": "registered feed endpoint",
+                                 "origin_claimed": None, "origin_state": "NOT_STATED", "syndicated": False,
+                                 "note": "The fixture capture states no origin, so outlets cannot be counted as independent.",
+                                 "reference": "provenance-chain-v1"},
             "members": [{"capture_id": f"fixture-member-{index}", "full_text": text,
                          "source_url": f"https://example.invalid/fixture/member/{index}", "captured_at": STAMP}],
         })

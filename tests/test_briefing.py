@@ -163,7 +163,7 @@ class BriefingTests(unittest.TestCase):
         text = " ".join(visible_text(result).split())
         self.assertTrue(all_blocks(result, "briefing_title"))
         self.assertTrue(all(block["priority"] == "LEAD" for block in all_blocks(result) if block.get("briefing_id")))
-        for label, key in (("Why it matters:", "why_it_matters"), ("Watch next:", "watch_next"), ("Caveat:", "uncertainty")):
+        for label, key in (("WHY IT MAY MATTER", "why_it_matters"), ("CHECK NEXT", "watch_next"), ("STILL UNKNOWN", "uncertainty")):
             self.assertIn(label + " " + item[key], text)
         self.assertNotIn("Why included:", text)
         report = Path(result["report_path"]).read_text()
@@ -232,7 +232,7 @@ class BriefingTests(unittest.TestCase):
         self.assertEqual(result["omitted_stories"], 1)
         text = visible_text(result)
         self.assertIn("MARKET CATALYST RADAR", text)
-        self.assertIn("Caveat:", text)
+        self.assertIn("STILL UNKNOWN", text)
         self.assertIn("other story in the full report", text)
         self.assertIn("INFORMATION ONLY", text)
         for dropped in ("Age limit", "Collected ", "Read 1 of", "B-", "Qoder summary"):
@@ -255,19 +255,19 @@ class BriefingTests(unittest.TestCase):
         text = " ".join(visible_text(result).split())
         self.assertIn("SOCIAL / RUMOUR · Fixture source", text)
         self.assertTrue(all(b["section"] == "social" and b["priority"] == "WATCH"
-                            for b in all_blocks(result, "briefing_fact")))
+                            for b in all_blocks(result, "briefing_title")))
         self.assertTrue(all(b["section"] == "social" for b in all_blocks(result) if b.get("briefing_id")))
         self.assert_briefing_geometry(result)
 
     def test_source_and_omission_counts_use_correct_singular_and_plural(self):
         text = " ".join(visible_text(self.render(self.feed)).split())
-        self.assertIn("· 2 source reports", text)
+        self.assertIn("· 2 captured reports", text)
         self.assertIn("1 other story in the full report", text)
         self.feed["briefing"] = synthesis(self.feed, (0,))
         text = " ".join(visible_text(self.render(self.feed)).split())
-        self.assertIn("· 1 source report", text)
+        self.assertIn("· 1 captured report", text)
         self.assertIn("2 other stories in the full report", text)
-        for typo in ("1 source reports", "2 other story in"):
+        for typo in ("1 captured reports", "2 other story in"):
             self.assertNotIn(typo, text)
 
     def test_six_themes_pack_three_cards_per_dynamic_height_page(self):

@@ -386,7 +386,67 @@ def _batch_result(batch, *, status=None, reason=None, **extra):
         fields["report"] = copy.deepcopy(batch["report"])
     if batch.get("links"):
         fields["links"] = copy.deepcopy(batch["links"])
+    if batch.get("status_notice"):
+        fields["status_notice"] = copy.deepcopy(batch["status_notice"])
     return _result(status or batch["status"], reason, **fields, **extra)
+
+
+def _carded_selection(feed: dict, manifest: dict) -> list[dict]:
+    """Exactly the cards the sheet drew, in sheet order, read from the render audit.
+
+    The previous path rebuilt the list from ``display_events`` here, so the identifiers in the text
+    message could drift from the identifiers on the images. The manifest entries are what the
+    renderer actually drew; the event layer is only the fallback for older manifests.
+    """
+    entries = [entry for entry in ((manifest.get("renderer") or {}).get("entries") or [])
+               if not entry.get("kind") and entry.get("card_id") and entry.get("anchor") and entry.get("event_ids")]
+    if not entries:
+        from .events import cards as event_cards
+        return event_cards(feed)
+    titles = {event["event_id"]: event["headline"] for event in (feed.get("events") or {}).get("events", [])}
+    return [{"card_id": entry["card_id"], "anchor": entry["anchor"], "event_ids": entry["event_ids"],
+             "title": next((titles[key] for key in entry["event_ids"] if key in titles), "")}
+            for entry in entries]
+
+
+NON_MATERIAL_CHANGES = {"OUTLET_REPEAT", "WORDING_ONLY", "NO_MATERIAL_UPDATE"}
+
+
+def _material_change(feed: dict) -> bool:
+    """True when a carded event is a new development or a real change, not a re-wording."""
+    return any(event["display_state"] in {"NEW_EVENT", "MEANINGFUL_UPDATE"}
+               and event.get("change_kind") not in NON_MATERIAL_CHANGES
+               for event in (feed.get("events") or {}).get("events", []))
+
+
+def _no_change_text(feed: dict) -> str:
+    assessed = (feed.get("freshness") or {}).get("assessed_at") or feed["generated_at"]
+    stamp = model.timestamp(assessed).astimezone(SGT).strftime("%d %b %H:%M SGT")
+    return ("CATALYST RADAR — NO MATERIAL CHANGE\n"
+            f"Scanned {stamp} SGT. Every carded development is unchanged since the last briefing"
+            " (re-wordings and repeat coverage only).\n"
+            "The full images from the previous briefing still stand; this text replaces a repeat send.\n"
+            "Information only, not investment advice.")
+
+
+def _status_text(feed: dict) -> str | None:
+    """The separate collection-status message: which sources failed or were blocked, and when each last worked.
+
+    Kept out of the images so a reader who wants the news is not reading plumbing.
+    """
+    sources = (feed.get("collection") or {}).get("sources") or []
+    trouble = [source for source in sources if source["status"] in {"FAILED", "DENIED_BY_ORIGIN"}]
+    if not trouble:
+        return None
+    lines = ["CATALYST RADAR — COLLECTION STATUS", "Information only."]
+    for source in trouble:
+        label = "blocked by the source's own edge policy" if source["status"] == "DENIED_BY_ORIGIN" else "failed"
+        lines.append(f"- {source.get('id') or source.get('name') or 'unnamed source'}: {label}"
+                     + (f" ({source['reason']})" if source.get("reason") else ""))
+        if source.get("last_success_at"):
+            when = model.timestamp(source["last_success_at"]).astimezone(SGT).strftime("%d %b %H:%M SGT")
+            lines.append(f"  · last succeeded {when}")
+    return "\n".join(lines)
 
 
 def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope, transport, include_report):
@@ -412,24 +472,40 @@ def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope
     briefing_id = model.digest(material(feed["briefing"])) if "briefing" in feed else None
     if destination["has_success"] and destination.get("last_briefing_id") == briefing_id and all(destination["sent_stories"].get(key) == value for key, value in stories.items()):
         return _result("SKIPPED_NO_CHANGE", "NO_NEW_OR_CHANGED_MATERIAL_CONTENT", content_id=model.content_id(feed))
+    # Owner option (events.options.material_gate): when the capture changed but nothing carded is a
+    # real development, one short status text goes out instead of repeating the images. The chat is
+    # never silent — the slot still reports — it just does not re-send unchanged cards.
+    gate = bool(((feed.get("events") or {}).get("options") or {}).get("material_gate"))
+    gated = gate and destination["has_success"] and not _material_change(feed)
     batch = {
         "batch_id": model.digest({key: manifest.get(key) for key in _MANIFEST_KEYS}),
         "run_id_hash": model.digest(manifest["run_id"]), "content_id": model.content_id(feed),
         "created_at": model.iso(_now()), "status": "NOT_ATTEMPTED",
-        "pages": [{"page": index + 1, "sha256": _sha(file["data"]), "status": "NOT_ATTEMPTED", "attempts": 0}
-                  for index, file in enumerate(files)],
+        "pages": [] if gated else [{"page": index + 1, "sha256": _sha(file["data"]), "status": "NOT_ATTEMPTED", "attempts": 0}
+                                   for index, file in enumerate(files)],
     }
-    jobs = list(zip(batch["pages"], files))
-    if include_report:
-        batch["report"] = {"sha256": _sha(report["data"]), "status": "NOT_ATTEMPTED", "attempts": 0}
-        jobs.append((batch["report"], report))
-    if (feed.get("events") or {}).get("events"):
-        # An image cannot carry a clickable link, so the same events go out as text messages
-        # split at event boundaries against one report timestamp shared with the images.
-        from .events import display_events, links_messages
-        reference = model.timestamp((feed.get("freshness") or {}).get("assessed_at") or feed["generated_at"])
-        # Exactly the carded events, so the text links and the image cards cannot drift apart.
-        parts = links_messages(feed, display_events(feed), reference)
+    if gated:
+        batch["gate"] = "NO_MATERIAL_CHANGE"
+        parts = [_no_change_text(feed)]
+        jobs = []
+    else:
+        jobs = list(zip(batch["pages"], files))
+        if include_report:
+            batch["report"] = {"sha256": _sha(report["data"]), "status": "NOT_ATTEMPTED", "attempts": 0}
+            jobs.append((batch["report"], report))
+        if (feed.get("events") or {}).get("events"):
+            # An image cannot carry a clickable link, so the same events go out as text messages
+            # split at event boundaries against one report timestamp shared with the images.
+            from .events import links_messages
+            reference = model.timestamp((feed.get("freshness") or {}).get("assessed_at") or feed["generated_at"])
+            # Exactly the cards the sheet drew, so the text links and the image cards cannot drift apart.
+            parts = links_messages(feed, _carded_selection(feed, manifest), reference)
+        else:
+            parts = []
+        notice = _status_text(feed)
+        if notice:
+            parts = parts + [notice]
+    if parts:
         batch["links"] = [{"sha256": _sha(part.encode("utf-8")), "status": "NOT_ATTEMPTED", "attempts": 0} for part in parts]
         jobs.extend(zip(batch["links"], [{"field": "text", "data": part} for part in parts]))
     destination["batches"].append(batch)
@@ -471,6 +547,8 @@ def _publish_locked(feed, manifest, root, files, report, state_path, chat, scope
         destination["last_content_id"] = batch["content_id"]
         destination["last_briefing_id"] = briefing_id
         batch["status"] = "SENT"
+        if gated:
+            batch["gate_sent"] = True  # The next unchanged slot dedupes instead of repeating the notice.
         storage.write_json(state_path, state)
         return _batch_result(batch)
     except _Reject as error:

@@ -33,7 +33,12 @@ BROWSERS = (
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 )
-SECTIONS = (("happened", "WHAT HAPPENED"), ("impact", "POTENTIAL RELEVANCE · ANALYSIS"), ("unknown", "STILL UNKNOWN"))
+# The answers come before the audit trail: what is new, who it touches, how it could reach a
+# number, what is still open, what to check. ``happened`` and ``unknown`` are the pre-research keys
+# that a card without an event layer still carries.
+SECTIONS = (("new_fact", "NEW FACT", ("happened",)), ("affected", "WHO IT TOUCHES", ()),
+            ("mechanism", "HOW IT REACHES A NUMBER", ()), ("impact", "WHY IT MAY MATTER", ()),
+            ("gap", "STILL UNKNOWN", ("unknown", "uncertainty")), ("next_check", "CHECK NEXT", ("watch_next",)))
 CSS = """
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
@@ -85,6 +90,13 @@ body { margin: 0; width: 540px; background: #060D1F; color: #F8FAFC;
   border: 1px solid #1E3A6E; border-radius: 999px; padding: 2px 7px; background: #0B1730; }
 .cnt { margin-left: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px; color: #8CA0C0; }
+.cid { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px;
+  font-weight: 700; letter-spacing: .06em; color: #7DD3FC; background: rgba(56,189,248,.08);
+  border: 1px solid rgba(56,189,248,.30); border-radius: 6px; padding: 2px 6px; }
+.times { margin: 7px 0 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px; line-height: 1.5; color: #8296B7; letter-spacing: .01em; }
+.rank { margin: 6px 0 0; font-size: 10.5px; font-weight: 700; letter-spacing: .03em; color: #93A7C7;
+  border-left: 2px solid #1E3A6E; padding-left: 7px; line-height: 1.45; }
 .rowline { background: #0B1730; border: 1px solid #16294F; border-radius: 10px;
   padding: 8px 11px 9px; display: flex; flex-direction: column; gap: 3px; }
 .rowline .rl-label { font-size: 9.5px; font-weight: 800; letter-spacing: .12em; color: #8FA6C9; }
@@ -132,16 +144,23 @@ def _card_html(card: dict) -> str:
         colour = ACCENT.get(card.get("direction"), ACCENT["UNKNOWN"])
         parts.append('<p class="im"><span class="lb">DIRECTION</span><b style="color:' + colour + '">'
                      + escape(card["direction_line"]) + "</b></p>")
-    for key, label in SECTIONS:
-        value = card.get(key)
-        if isinstance(value, str) and value.strip():
+    for key, label, fallbacks in SECTIONS:
+        value = next((card.get(name) for name in (key,) + fallbacks
+                      if isinstance(card.get(name), str) and card[name].strip()), None)
+        if value:
             parts.append('<p class="im"><span class="lb">' + label + "</span>" + escape(value.strip()) + "</p>")
-    meta = ['<span class="age">' + escape(card["age"]) + "</span>"] if card.get("age") else []
+    ident = ("%s · %s" % (card["card_id"], card["anchor"])) if card.get("card_id") and card.get("anchor") else None
+    meta = (['<span class="cid">' + escape(ident) + "</span>"] if ident else [])
+    meta += ['<span class="age">' + escape(card["age"]) + "</span>"] if card.get("age") else []
     meta += ['<span class="chip">' + escape(chip) + "</span>" for chip in card.get("chips") or [] if chip]
     if card.get("count"):
         meta.append('<span class="cnt">' + escape(card["count"]) + "</span>")
     if meta:
         parts.append('<div class="meta">' + "".join(meta) + "</div>")
+    if card.get("timestamps"):
+        parts.append('<p class="times">' + escape(card["timestamps"]) + "</p>")
+    if card.get("rank"):
+        parts.append('<p class="rank">' + escape(card["rank"]) + "</p>")
     parts.append("</article>")
     return "".join(parts)
 
@@ -183,7 +202,8 @@ def sheet_html(cards: list[dict], meta: dict, css_width: int = CSS_WIDTH, slim: 
     fixture = '<div class="fixture">' + escape(model.FIXTURE_LABEL) + "</div>" if meta.get("is_fixture") else ""
     notes = "" if slim else "".join('<div class="note">' + escape(note) + "</div>" for note in meta.get("notes", []))
     stamp = "".join("<div>" + escape(line) + "</div>" for line in meta["stamp"])
-    foot = "".join("<div>" + escape(line) + "</div>" for line in meta["footer"])
+    # One footer per briefing, on the page that opens it; continuation pages carry the slim masthead only.
+    foot = "".join("<div>" + escape(line) + "</div>" for line in meta["footer"]) if not slim else ""
     if slim:
         masthead = ('<div class="masthead slim"><div class="brand">MARKET CATALYST RADAR</div>'
                     '<div class="stamp">' + stamp + "</div></div>")

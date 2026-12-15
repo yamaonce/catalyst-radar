@@ -108,7 +108,12 @@
       "MEANINGFUL_UPDATE": 720,
       "BACKGROUND": 2880
     },
-    "group_corroborated_overlap": 0.34
+    "group_corroborated_overlap": 0.34,
+    "currency_hours": 12,
+    "fresh_rank_minutes": 720,
+    "direction_min_classified": 5,
+    "direction_min_share_pct": 5,
+    "material_gate": false
   },
   "content": {
     "enabled": true,

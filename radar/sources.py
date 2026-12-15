@@ -760,6 +760,30 @@ def publisher_name(record: dict, source: Source) -> str:
     return PUBLISHER_BY_HOST.get(host, host or source.name)
 
 
+ORIGIN_PATTERNS = (
+    r"[([]\s*(Reuters|Associated Press|AP|AFP|Bloomberg|PA Media|DPA|Kyodo)\s*[)\]]",
+    r"\b(Reuters|Bloomberg|Associated Press|AFP)\s+(?:reports?|says|said|told)\b",
+    r"\bsource\s*[:\-]\s*([A-Za-z][A-Za-z0-9' .&-]{2,28})",
+    r"\boriginally (?:published|posted)(?:\s+(?:by|at|on|here))?\s+([A-Za-z][A-Za-z0-9' .&-]{2,28})",
+    r"\bwith (?:additional )?reporting (?:from|by)\s+([A-Za-z][A-Za-z0-9' .&-]{2,28})",
+)
+
+
+def origin_claimed(*texts: str) -> str | None:
+    """The origin a capture credits by name, or None. Never inferred from the outlet's habits.
+
+    Without an explicit byline the pipeline cannot know whether a page holds its own reporting or a
+    reprint, and saying so is the point: two outlets carrying one unstated origin is not two sources.
+    """
+    for text in texts:
+        for pattern in ORIGIN_PATTERNS:
+            match = re.search(pattern, text or "", re.I)
+            if match:
+                value = " ".join((match.group(1) if match.lastindex else match.group()).split()).strip(" .,-—–'\"")
+                return value if value and value.lower() not in {"the", "a", "an", "this", "their"} else None
+    return None
+
+
 def normalize(record: dict, source: Source, captured: str, watchlist: list[str], observations: dict) -> dict:
     key = source.id + ":" + record["key"]
     first = observations.setdefault(key, captured)
@@ -794,6 +818,16 @@ def normalize(record: dict, source: Source, captured: str, watchlist: list[str],
             result["filing_items"] = record["items"]
     if record.get("manual_access"):
         result["manual_access"] = record["manual_access"]
+    origin = origin_claimed(record["headline"], record["summary"], record["full_text"])
+    result["provenance_chain"] = {
+        "page_publisher": result["publisher"], "collected_from": source.name, "collected_from_id": source.id,
+        "collected_via": "registered feed endpoint", "origin_claimed": origin,
+        "origin_state": "STATED" if origin else "NOT_STATED",
+        "syndicated": bool(origin) and origin.casefold() not in result["publisher"].casefold(),
+        "note": ("The capture credits an origin by name." if origin else
+                 "The capture states no origin, so this page may hold its own reporting or a reprint; outlets "
+                 "carrying it cannot be counted as independent sources."),
+        "reference": "provenance-chain-v1"}
     result["credibility"] = {"tier": source.tier or ("WIRE" if source.kind != "SOCIAL" else "AGGREGATOR"),
                              "reference": "credibility-tiers-v1", "basis": source.name}
     named = result["selection"]["headline_symbols"]

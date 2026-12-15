@@ -21,6 +21,10 @@ PAGE_WIDTH = 1080
 PAGE_MIN_HEIGHT, PAGE_MAX_HEIGHT = 480, 2400
 SOURCE_PAGE_HEIGHT = 1350
 SGT = timezone(timedelta(hours=8), "SGT")
+# One classified story cannot describe a news environment. Below either floor the header reads
+# INCONCLUSIVE with the reason; the owner can widen or narrow the bar in config.json.
+DEFAULT_DIRECTION_MIN_CLASSIFIED = 5
+DEFAULT_DIRECTION_MIN_SHARE_PCT = 5
 
 
 class FeedError(ValueError):
@@ -73,29 +77,61 @@ def story_mix(feed: dict) -> dict:
     return counts
 
 
-def direction_read(feed: dict, up: str = "▲", down: str = "▼") -> dict:
-    """One plain bullish/bearish line built from the classified story mix.
+def direction_counts(feed: dict) -> dict:
+    """Five separate non-social tallies: a MIXED story is not neutral and neither is an unassessed one.
 
-    The counts say how many captured stories a classification rule matched, never what the
-    market will do. The verdict word describes only that classified subset, so thin coverage
-    stays visible instead of reading as conviction; a zero denominator is unassessed coverage,
-    not a bearish tape. ``up``/``down`` are the font-safe arrow glyphs for the Pillow renderer,
-    which would otherwise print a code-point placeholder.
+    ``classified`` counts only the one-way stories a lean may describe; MIXED is reported apart because
+    it names conflicting evidence, not a direction. Social posts are counted apart because their
+    classification says the post was classified, not that the claim is true.
     """
-    mix = story_mix(feed)
-    total = mix["positive"] + mix["negative"] + mix["other"]
-    if mix["directional"]:
-        balance = ("positive" if mix["positive"] > mix["negative"]
-                   else "negative" if mix["negative"] > mix["positive"] else "mixed")
-        verdict = {"positive": "BULLISH LEAN", "negative": "BEARISH LEAN", "mixed": "MIXED"}[balance]
-        text = (f"DIRECTION · {verdict} · {mix['positive']} BULLISH {up} · {mix['negative']} BEARISH {down}"
-                f" of {total} non-social stories · {mix['other']} unassessed, mixed or neutral"
-                " · classified story mix, not a forecast")
+    counts = {"bullish": 0, "bearish": 0, "mixed": 0, "neutral": 0, "unassessed": 0, "social": 0}
+    for alert in feed.get("alerts", ()):
+        if section(alert) == "social":
+            counts["social"] += 1
+            continue
+        counts[{"POSITIVE": "bullish", "NEGATIVE": "bearish", "MIXED": "mixed",
+                "NEUTRAL": "neutral"}.get(alert["potential_impact"], "unassessed")] += 1
+    counts["news"] = counts["bullish"] + counts["bearish"] + counts["mixed"] + counts["neutral"] + counts["unassessed"]
+    counts["classified"] = counts["bullish"] + counts["bearish"]
+    return counts
+
+
+def direction_read(feed: dict, up: str = "▲", down: str = "▼") -> dict:
+    """One plain bullish/bearish line, withheld when too few stories carry a one-way classification.
+
+    The counts say how many captured stories a classification rule matched, never what the market
+    will do. Measured on the 2026-12-14 brief: one bearish story out of 118 printed "BEARISH LEAN".
+    Below either floor the verdict reads ``INCONCLUSIVE`` with the reason that produced it, and a zero
+    denominator reads as quiet coverage, never as bearish. ``up``/``down`` are the font-safe arrow
+    glyphs for the Pillow renderer, which would otherwise print a code-point placeholder.
+    """
+    counts = direction_counts(feed)
+    options = ((feed.get("events") or {}).get("options") or {})
+    floor = options.get("direction_min_classified", DEFAULT_DIRECTION_MIN_CLASSIFIED)
+    share = options.get("direction_min_share_pct", DEFAULT_DIRECTION_MIN_SHARE_PCT)
+    total, directional = counts["news"], counts["classified"]
+    body = (f"{counts['bullish']} BULLISH {up} · {counts['bearish']} BEARISH {down}"
+            f" · {counts['mixed']} MIXED · {counts['neutral']} NEUTRAL · {counts['unassessed']} UNASSESSED of {total} non-social")
+    if not directional:
+        return {"text": f"DIRECTION · INCONCLUSIVE · {body} · no story carries a one-way classification,"
+                        " which is quiet coverage, not a bearish signal",
+                "verdict": "INCONCLUSIVE", "balance": "neutral", "counts": dict(counts),
+                "basis": "NO_ONE_WAY_CLASSIFIED", "reason": "no captured story was classified bullish or bearish"}
+    balance = ("positive" if counts["bullish"] > counts["bearish"]
+               else "negative" if counts["bearish"] > counts["bullish"] else "mixed")
+    pct = round(100 * directional / total) if total else 0
+    if directional < floor:
+        verdict, basis = "INCONCLUSIVE", "TOO_FEW_CLASSIFIED"
+        reason = f"only {directional} classified {'story' if directional == 1 else 'stories'} against a floor of {floor}"
+    elif total and pct < share:
+        verdict, basis = "INCONCLUSIVE", "THIN_CLASSIFIED_SHARE"
+        reason = f"classified stories are {pct}% of the capture, below the {share}% floor"
     else:
-        balance, verdict = "neutral", "NO CLASSIFIED DIRECTION"
-        text = (f"DIRECTION · {verdict} · 0 BULLISH {up} · 0 BEARISH {down} of {total} non-social stories"
-                " · all unassessed, mixed or neutral · quiet coverage, not a bearish signal")
-    return {"text": text, "verdict": verdict, "balance": balance, "counts": dict(mix)}
+        basis = "MAJORITY_DIRECTION" if balance != "mixed" else "SPLIT_DIRECTION"
+        verdict = {"positive": "BULLISH LEAN", "negative": "BEARISH LEAN", "mixed": "MIXED"}[balance]
+        reason = f"{directional} classified stories ({pct}% of the capture) support this lean"
+    return {"text": f"DIRECTION · {verdict} · {body} · {reason} · classified story mix, not a forecast",
+            "verdict": verdict, "balance": balance, "counts": dict(counts), "basis": basis, "reason": reason}
 
 
 def briefing_copy(alert: dict) -> dict:
@@ -224,7 +260,9 @@ def validate_events(block: dict, feed: dict) -> dict:
     counts = block.get("counts")
     _require(isinstance(counts, dict), "EVENT_COUNTS_REQUIRED")
     for key in ("events", "article_mentions", "visible_events", "new_events", "meaningful_updates",
-                "publisher_edits", "unchanged", "background", "suppressed", "unverified_claims", "direct_watchlist"):
+                "publisher_edits", "unchanged", "background", "suppressed", "unverified_claims", "direct_watchlist",
+                "new_developments", "material_updates", "commentary_held_back", "opinion_or_question",
+                "outlet_repeats_only"):
         _require(type(counts.get(key)) is int and counts[key] >= 0, "INVALID_EVENT_COUNT_" + key.upper())
     _require(counts["events"] == len(events), "EVENT_COUNT_MISMATCH")
     excluded = counts.get("promoter_posts_excluded", 0)
@@ -265,6 +303,52 @@ def validate_events(block: dict, feed: dict) -> dict:
         _require(type(event.get("independent_confirmation")) is bool and event["independent_confirmation"] is False, "EVENT_CONFIRMATION_NOT_ESTABLISHED")
         changes = event.get("what_changed")
         _require(isinstance(changes, list) and bool(changes) and all(isinstance(c, str) and bool(c.strip()) for c in changes), "EVENT_CHANGE_EXPLANATION_REQUIRED")
+        _require(event.get("change_kind") in {"FIRST_CAPTURE", "FIGURE_ADDED", "NEW_DOCUMENT", "CLAIM_CORRECTED",
+                                             "INCIDENT_RESOLVED", "GUIDANCE_CHANGED", "PRIMARY_SOURCE_ADDED",
+                                             "OUTLET_REPEAT", "WORDING_ONLY", "NO_MATERIAL_UPDATE"}, "INVALID_EVENT_CHANGE_KIND")
+        _require(event.get("development_state") in {"NEW_DEVELOPMENT", "UPDATE", "MINOR_EDIT", "BACKGROUND", "REPEAT",
+                                                    "COMMENTARY", "QUESTION", "CLAIM"}, "INVALID_EVENT_DEVELOPMENT_STATE")
+        for field in ("reader_status", "status_basis"):
+            _require(isinstance(event.get(field), str) and bool(event[field].strip()), "EVENT_TEXT_REQUIRED_" + field.upper())
+        outlets = event.get("outlets")
+        _require(isinstance(outlets, dict) and isinstance(outlets.get("outlets"), list) and outlets["outlets"]
+                 and type(outlets.get("outlet_count")) is int and outlets["outlet_count"] == len(set(outlets["outlets"]))
+                 and outlets.get("origin_state") in {"STATED", "MIXED", "NOT_STATED"}
+                 and isinstance(outlets.get("tag"), str) and bool(outlets["tag"])
+                 and outlets.get("reference") == "provenance-chain-v1", "INVALID_EVENT_OUTLETS")
+        note = event.get("confirmation_note", "")
+        # The card tag and the evidence note may not disagree: both are checked against one tally.
+        _require(str(outlets["outlet_count"]) in note or outlets["outlet_count"] == 1 and "Single captured outlet" in note,
+                 "EVENT_NOTE_OUTLET_COUNT_NOT_DISCLOSED")
+        _require(outlets["outlets"][0] in note, "EVENT_NOTE_OUTLET_NOT_NAMED")
+        figures = event.get("figures")
+        _require(isinstance(figures, list), "EVENT_FIGURES_REQUIRED")
+        figure_pool = "\n".join(filter(None, (event["headline"], event["summary"])))
+        for fact in figures:
+            _require(isinstance(fact, dict) and isinstance(fact.get("value"), str) and bool(fact["value"])
+                     and isinstance(fact.get("kind"), str) and bool(fact["kind"])
+                     and isinstance(fact.get("attribution"), str) and bool(fact["attribution"])
+                     and isinstance(fact.get("passage"), str) and fact["value"] in fact["passage"], "INVALID_EVENT_FIGURE")
+        if figures:
+            _require("concrete figures captured" in note, "EVENT_NOTE_FIGURES_NOT_DISCLOSED")
+            _require(figures[0]["value"] in note, "EVENT_NOTE_FIGURE_NOT_NAMED")
+        else:
+            _require("no concrete figure appears" in note, "EVENT_NOTE_FIGURE_ABSENT")
+        research = event.get("research")
+        _require(isinstance(research, dict) and research.get("reference") == "research-fields-v1"
+                 and all(isinstance(research.get(key), str) and bool(research[key].strip())
+                         for key in ("new_fact", "affected", "mechanism", "materiality_gap", "next_check")), "INVALID_EVENT_RESEARCH")
+        rank = event.get("materiality")
+        _require(isinstance(rank, dict) and rank.get("reference") == "materiality-rank-v1"
+                 and type(rank.get("score")) is int and rank["score"] >= 0
+                 and isinstance(rank.get("criteria"), list) and len(rank["criteria"]) == 6
+                 and all(isinstance(row, dict) and isinstance(row.get("code"), str) and type(row.get("met")) is bool
+                         and isinstance(row.get("basis"), str) and bool(row["basis"].strip()) for row in rank["criteria"])
+                 and isinstance(rank.get("reason"), str) and rank["reason"].startswith("Prioritised"), "INVALID_EVENT_MATERIALITY")
+        currency = event.get("currency")
+        _require(currency is None or (isinstance(currency, dict) and currency.get("state") in {"CURRENT_CLAIM", "STALE_CURRENT_CLAIM"}
+                                      and isinstance(currency.get("phrase"), str) and currency["phrase"]
+                                      and isinstance(currency.get("note"), str) and currency["note"]), "INVALID_EVENT_CURRENCY")
         sources = event.get("sources")
         _require(isinstance(sources, list) and len(sources) == len(set(story_ids)), "EVENT_SOURCES_REQUIRED")
         for source in sources:
@@ -384,6 +468,17 @@ def validate_feed(feed: dict) -> dict:
             _require(isinstance(credibility, dict) and credibility.get("tier") in CREDIBILITY_TIERS
                      and isinstance(credibility.get("reference"), str) and bool(credibility["reference"].strip())
                      and isinstance(credibility.get("basis"), str) and bool(credibility["basis"].strip()), "INVALID_CREDIBILITY_TIER")
+        chain = alert.get("provenance_chain")
+        _require(isinstance(chain, dict) and isinstance(chain.get("page_publisher"), str) and chain["page_publisher"].strip()
+                 and isinstance(chain.get("collected_from"), str) and chain["collected_from"].strip()
+                 and isinstance(chain.get("collected_from_id"), str) and chain["collected_from_id"].strip()
+                 and chain.get("origin_state") in {"STATED", "NOT_STATED"} and type(chain.get("syndicated")) is bool
+                 and chain.get("reference") == "provenance-chain-v1"
+                 and isinstance(chain.get("note"), str) and bool(chain["note"].strip())
+                 and (chain.get("origin_claimed") is None or (isinstance(chain["origin_claimed"], str)
+                      and chain["origin_claimed"] in alert["headline"] + "\n" + alert["summary"] + "\n" + alert["full_text"]))
+                 and (chain.get("origin_state") == "STATED") == (chain.get("origin_claimed") is not None),
+                 "INVALID_PROVENANCE_CHAIN")
         content = alert.get("content")
         if content is not None:
             _require(isinstance(content, dict) and content.get("access_level") in {"FULL_TEXT", "PREVIEW_ONLY", "HEADLINE_ONLY", "FAILED"}, "INVALID_CONTENT_ACCESS_LEVEL")

@@ -185,7 +185,7 @@ class EvidenceAndAgeTests(unittest.TestCase):
 
     def test_the_summary_line_uses_actual_counts_and_allows_a_quiet_briefing(self):
         block, _ = build([named("wire", "NVDA", "Nvidia confirms a supply constraint for its newest accelerator")])
-        self.assertEqual(block["summary_line"], "1 new event")
+        self.assertEqual(block["summary_line"], "1 new development")
         _, history = build([named("wire", "NVDA", "Nvidia confirms a supply constraint for its newest accelerator")])
         quiet, _ = build([named("wire", "NVDA", "Nvidia confirms a supply constraint for its newest accelerator")], history)
         self.assertIn("unchanged", quiet["summary_line"])
@@ -253,19 +253,35 @@ class TickerAccuracyTests(unittest.TestCase):
 
 
 class LinksMessageTests(unittest.TestCase):
-    def test_the_links_message_carries_event_ids_and_clickable_sources(self):
-        block, _ = build([named("wire", "NVDA", "Nvidia confirms a supply constraint for its newest accelerator")])
-        message = events.links_message(feed_of([named("wire", "NVDA", "Nvidia confirms a supply constraint")]),
-                                       block["events"], NOW)
-        self.assertIn(block["events"][0]["event_id"][:8].upper(), message)
+    def feed_with_events(self, alerts):
+        feed = feed_of(alerts)
+        feed["events"], _ = events.build(feed, {}, {}, NOW)
+        return feed
+
+    def test_the_links_message_carries_card_ids_and_clickable_sources(self):
+        feed = self.feed_with_events([named("wire", "NVDA", "Nvidia confirms a supply constraint")])
+        message = events.links_message(feed, events.cards(feed), NOW)
+        anchor = feed["events"]["events"][0]["event_id"][:8].upper()
+        self.assertIn("C1 · " + anchor, message)
         self.assertIn("https://example.invalid/fixture/wire", message)
+        self.assertIn("PUBLISHED ", message)
+        self.assertIn("FIRST CAPTURED ", message)
         self.assertLessEqual(len(message), 4096)
+
+    def test_a_card_identifier_appears_in_both_the_card_and_the_links(self):
+        # The defect this guards: images carried a briefing hash while the text message listed
+        # display_events under an unrelated identifier, so no card could be traced to its links.
+        feed = self.feed_with_events([named("wire", "NVDA", "Nvidia confirms a supply constraint")])
+        cards = events.cards(feed)
+        message = events.links_message(feed, cards, NOW)
+        self.assertEqual(cards[0]["card_id"], "C1")
+        self.assertIn("[%s · %s]" % (cards[0]["card_id"], cards[0]["anchor"]), message)
 
     def test_a_captured_url_is_never_followed_or_rewritten(self):
         alert = story("odd", "A capture with an awkward link",
                       source_url="https://example.invalid/a?b=1&c=<script>")
-        block, _ = build([alert])
-        message = events.links_message(feed_of([alert]), block["events"], NOW)
+        feed = self.feed_with_events([alert])
+        message = events.links_message(feed, events.cards(feed), NOW)
         self.assertIn(alert["source_url"], message)
 
 

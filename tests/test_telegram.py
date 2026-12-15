@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from radar import model, storage, telegram
+from radar import events, model, storage, telegram
 
 LABEL = "TEST FIXTURE — NOT MARKET DATA"
 TOKEN = "123456:TEST_FIXTURE_NOT_A_REAL_BOT_TOKEN"
@@ -44,6 +44,10 @@ def fixture_feed(now, stories=1):
             "published_at": stamp, "first_observed_at": stamp, "provenance": "UNVERIFIED",
             "verification_state": "UNCHECKED", "verification_refs": [], "potential_impact": "UNKNOWN",
             "impact_explanation": LABEL, "classification": {"method": "NONE"}, "members": [f"test-origin-{number}"],
+            "provenance_chain": {"page_publisher": LABEL, "collected_from": LABEL, "collected_from_id": "test-source",
+                                 "collected_via": "registered feed endpoint", "origin_claimed": None,
+                                 "origin_state": "NOT_STATED", "syndicated": False, "note": LABEL,
+                                 "reference": "provenance-chain-v1"},
         })
     return {
         "schema_version": 1, "mode": "INFORMATION_ONLY", "is_fixture": True, "fixture_label": LABEL,
@@ -59,6 +63,9 @@ def fixture_feed(now, stories=1):
 
 def message(kind="photo", message_id=11, chat=CHAT):
     result = {"message_id": message_id, "chat": {"id": chat}}
+    if kind == "text":
+        result["text"] = "CATALYST RADAR test message"
+        return {"ok": True, "result": result}
     media = {"file_id": "TEST_FIXTURE_FILE", "file_unique_id": "TEST_FIXTURE_UNIQUE"}
     if kind == "photo":
         result[kind] = [{**media, "width": 1080, "height": 1350}]
@@ -82,7 +89,8 @@ class FakeTransport:
             return {"ok": True, "result": {"id": self.chat}}
         if self.before_upload:
             self.before_upload(method, fields, file)
-        response = self.uploads.pop(0) if self.uploads else message("photo" if method == "sendPhoto" else "document")
+        response = self.uploads.pop(0) if self.uploads else message(
+            "text" if method == "sendMessage" else "photo" if method == "sendPhoto" else "document")
         if isinstance(response, BaseException):
             raise response
         return response
@@ -508,6 +516,55 @@ class PublisherTests(unittest.TestCase):
         self.feed["collection"]["status"] = "PARTIAL"
         self.manifest = self.render(self.feed)
         self.assertEqual(self.send()["status"], "SENT")
+
+    def sent_texts(self):
+        return [fields["text"] for method, fields, _ in self.fake.calls if method == "sendMessage"]
+
+    def test_the_links_message_reads_the_rendered_manifest_selection(self):
+        """The text links carry the card identifiers the sheet actually drew, not a rebuilt list."""
+        block, _ = events.build(self.feed, {}, {}, self.now)
+        self.feed["events"] = block
+        self.manifest = self.render(self.feed)
+        event_id = block["events"][0]["event_id"]
+        self.manifest["renderer"] = {"entries": [{"kind": None, "card_id": "C7", "anchor": "ANCHOR01",
+                                                  "event_ids": [event_id], "story_ids": ["test-story-0"]}]}
+        self.persist_manifest()
+        result = self.send()
+        self.assertEqual(result["status"], "SENT")
+        self.assertTrue(any("[C7 · ANCHOR01]" in text for text in self.sent_texts()))
+
+    def test_failed_sources_are_named_in_a_separate_status_message(self):
+        self.feed["collection"]["sources"].append({
+            "id": "coindesk", "name": LABEL + " blocked", "status": "DENIED_BY_ORIGIN",
+            "reason": "HTTP_403_ORIGIN_DENIAL", "last_success_at": model.iso(self.now), "records_scanned": None})
+        self.manifest = self.render(self.feed)
+        self.assertEqual(self.send()["status"], "SENT")
+        self.assertTrue(any("COLLECTION STATUS" in text and "coindesk" in text
+                            and "blocked by the source's own edge policy" in text
+                            and "last succeeded" in text for text in self.sent_texts()))
+        self.assertFalse(any("COLLECTION STATUS" in text for text in self.sent_texts()
+                             if "coindesk" not in text))
+
+    def test_the_material_gate_sends_one_notice_instead_of_repeated_images(self):
+        block, history = events.build(self.feed, {}, {}, self.now)
+        self.feed["events"] = block
+        block["options"]["material_gate"] = True
+        self.manifest = self.render(self.feed)
+        self.assertEqual(self.send()["status"], "SENT")
+        photos = len([call for call in self.fake.calls if call[0] == "sendPhoto"])
+        self.assertTrue(photos)
+        changed = copy.deepcopy(self.feed)
+        changed["alerts"][0]["summary"] = LABEL + " reworded"
+        block2, _ = events.build(changed, {}, history, self.now)
+        block2["options"]["material_gate"] = True  # cli passes config here in production.
+        changed["events"] = block2
+        self.manifest = self.render(changed)
+        self.feed = changed
+        result = self.send()
+        self.assertEqual(result["status"], "SENT")
+        self.assertEqual(len([call for call in self.fake.calls if call[0] == "sendPhoto"]), photos)
+        self.assertTrue(any("NO MATERIAL CHANGE" in text for text in self.sent_texts()))
+        self.assertEqual(self.destination()["batches"][-1].get("gate"), "NO_MATERIAL_CHANGE")
 
     def test_read_only_rate_limit_is_bounded_and_errors_are_sanitized(self):
         rate = {"ok": False, "error_code": 429, "parameters": {"retry_after": 1}, "description": TOKEN}

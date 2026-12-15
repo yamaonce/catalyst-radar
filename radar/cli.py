@@ -45,7 +45,7 @@ def load_config(root: Path) -> dict:
     if any(type(render[key]) is not int for key in render if key != "engine"):
         raise FeedError("INVALID_RENDER_CONFIGURATION")
     events_config = config.get("events", {})
-    if not isinstance(events_config, dict) or set(events_config) - {"max_cards", "background_cards", "group_min_overlap", "group_corroborated_overlap", "group_strict_overlap", "group_max_hours", "history_days", "windows_minutes"}:
+    if not isinstance(events_config, dict) or set(events_config) - {"max_cards", "background_cards", "group_min_overlap", "group_corroborated_overlap", "group_strict_overlap", "group_max_hours", "history_days", "windows_minutes", "currency_hours", "fresh_rank_minutes", "direction_min_classified", "direction_min_share_pct", "rank_weights", "material_gate"}:
         raise FeedError("INVALID_EVENTS_CONFIGURATION")
     content_config = config.get("content", {})
     if not isinstance(content_config, dict) or set(content_config) - {"enabled", "max_stories", "timeout_seconds", "full_text_chars", "preview_chars"}:
@@ -175,6 +175,7 @@ def main(argv=None) -> int:
     for name in ("collect", "briefing-input", "validate", "doctor", "sources", "events", "telegram-check", "setup-telegram", "schedule"):
         commands.add_parser(name)
     commands.add_parser("promo", help="Promoter-channel pressure read from the current capture: what a shill channel pushes and its risk markers, never a token recommendation")
+    commands.add_parser("metrics", help="Briefing-quality measurement: capture delay, duplicate rate, factual corrections, useful-alert rate")
     loop = commands.add_parser("loop", help="Bounded foreground loop, not an installed background schedule")
     loop.add_argument("--interval-minutes", type=int, default=30)
     loop.add_argument("--runs", type=int, default=48)
@@ -274,6 +275,15 @@ def main(argv=None) -> int:
                         row.get("security_flag") or "security not stated"))
                 for note in block.get("notes") or []:
                     print("  note: " + note)
+        elif args.command == "metrics":
+            from .metrics import markdown, report
+            data = report(read_json(root / "data" / "catalyst_feed.json"),
+                          read_json(root / "state" / "events.json") if (root / "state" / "events.json").exists() else {},
+                          read_json(root / "state" / "delivery.json") if (root / "state" / "delivery.json").exists() else {})
+            print(json.dumps(data, indent=2))
+            target = root / "reports" / "metrics.md"
+            target.write_text(markdown(data), encoding="utf-8")
+            print("Written: " + str(target))
         elif args.command == "doctor":
             from .web import browser_path
             config = load_config(root)

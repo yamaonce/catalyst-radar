@@ -168,6 +168,24 @@ class ExtractFactTests(unittest.TestCase):
         self.assertEqual(alert["extraction"]["content_type"], "UNVERIFIED_CLAIM")
 
 
+class FigureFactsTests(unittest.TestCase):
+    def test_a_figure_deep_in_a_long_sentence_stays_inside_its_stored_passage(self):
+        # The defect this guards: the 300-character cap could truncate a passage so that it no
+        # longer contained its own figure, failing validation with INVALID_EVENT_FIGURE.
+        alert = story("long", "Fixture headline carries 12 times the usual volume",
+                      full_text="The fixture desk wrote " + "filler words here " * 60
+                                + "about 12 times above the prior year and expects more.")
+        for fact in events.figure_facts(alert):
+            self.assertIn(fact["value"], fact["passage"])
+        self.assertLessEqual(max(len(fact["passage"]) for fact in events.figure_facts(alert)), 302)
+
+    def test_a_short_sentence_passage_is_stored_verbatim(self):
+        alert = {"headline": "Fixture chip sales rose 12 times", "summary": "", "full_text": ""}
+        facts = events.figure_facts(alert)
+        self.assertEqual(facts[0]["value"], "12 times")
+        self.assertEqual(facts[0]["passage"], "Fixture chip sales rose 12 times")
+
+
 class EventLayerUpgradeTests(unittest.TestCase):
     def test_opinion_is_not_displayed_as_a_new_factual_event(self):
         opinion = named("op", "NVDA", "Opinion: the rally will not last, argues a fixture columnist",
@@ -193,11 +211,19 @@ class EventLayerUpgradeTests(unittest.TestCase):
 
 
 def link_event(event_id, display_state="NEW_EVENT", n_sources=1, pad=0, **extra):
+    content_type = extra.pop("content_type", None)
     return {
         "event_id": event_id, "headline": LABEL + ": fixture event " + event_id,
-        "update_status": "NEW_EVENT", "evidence_status": "MEDIA_REPORT", "relationship": "DIRECT",
+        "lead_story_id": "lead-" + event_id, "story_ids": ["lead-" + event_id], "section": "positive",
+        "reader_status": "New development", "update_status": "NEW_EVENT", "content_type": content_type,
+        # Mirrors what events.build derives: an argument or an open question is never a card.
+        "development_state": extra.pop("development_state",
+                                       "COMMENTARY" if content_type in {"OPINION", "RETROSPECTIVE"} else "NEW_DEVELOPMENT"),
+        "evidence_status": "MEDIA_REPORT", "relationship": "DIRECT",
         "published_at": STAMP, "first_observed_at": STAMP, "newly_discovered": False,
         "what_changed": [], "display_state": display_state,
+        "outlets": {"outlet_count": n_sources, "outlets": ["Fixture Publisher %d" % index for index in range(min(n_sources, 3))],
+                    "origins": [], "origin_state": "NOT_STATED"},
         "confirmation_note": "Fixture note: syndicated copies of one report are not independent confirmation.",
         "sources": [{"name": "Fixture Publisher %d" % index, "published_at": STAMP,
                      "url": "https://example.invalid/fixture/%s/%d%s" % (event_id, index, "?pad=" + "x" * pad)}
@@ -207,15 +233,19 @@ def link_event(event_id, display_state="NEW_EVENT", n_sources=1, pad=0, **extra)
 
 
 def carded(evs):
-    """The same selection the image cards use, so links and cards cannot drift apart."""
-    return events.display_events({"events": {"events": evs}})
+    """The same selection the image cards and the link message use, so they cannot drift apart."""
+    return events.cards(link_feed(evs))
+
+
+def link_feed(evs):
+    return {"events": {"events": evs}}
 
 
 class LinksMessageTests(unittest.TestCase):
     def test_only_carded_events_appear_and_nothing_is_truncated(self):
         evs = [link_event("aaaaaaaa1111"), link_event("bbbbbbbb2222", display_state="UNCHANGED"),
                link_event("cccccccc3333")]
-        parts = events.links_messages({}, carded(evs), NOW)
+        parts = events.links_messages(link_feed(evs), carded(evs), NOW)
         joined = "\n".join(parts)
         self.assertIn("AAAAAAAA", joined)
         self.assertIn("CCCCCCCC", joined)
@@ -227,11 +257,11 @@ class LinksMessageTests(unittest.TestCase):
 
     def test_a_live_opinion_is_not_carded_so_it_is_not_linked(self):
         evs = [link_event("ffffffff6666", content_type="OPINION")]
-        self.assertEqual(events.links_messages({}, carded(evs), NOW), [])
+        self.assertEqual(events.links_messages(link_feed(evs), carded(evs), NOW), [])
 
     def test_oversized_event_splits_at_boundaries_and_keeps_every_url(self):
         evs = [link_event("dddddddd4444", n_sources=40, pad=160)]
-        parts = events.links_messages({}, carded(evs), NOW)
+        parts = events.links_messages(link_feed(evs), carded(evs), NOW)
         self.assertGreater(len(parts), 1)
         joined = "\n".join(parts)
         for index in range(40):
@@ -242,7 +272,8 @@ class LinksMessageTests(unittest.TestCase):
         self.assertIn("(continued)", parts[1])
 
     def test_no_carded_events_means_no_links_message(self):
-        self.assertEqual(events.links_messages({}, carded([link_event("eeeeeeee5555", display_state="UNCHANGED")]), NOW), [])
+        evs = [link_event("eeeeeeee5555", display_state="UNCHANGED")]
+        self.assertEqual(events.links_messages(link_feed(evs), carded(evs), NOW), [])
 
 
 class CausationGuardTests(unittest.TestCase):
@@ -323,32 +354,61 @@ class DirectionReadTests(unittest.TestCase):
         return {"alerts": rows}
 
     def test_the_verdict_names_the_leading_side_and_keeps_the_denominator_visible(self):
-        read = model.direction_read(self.alerts("NEGATIVE", "NEGATIVE", "POSITIVE", "UNKNOWN"))
+        read = model.direction_read(self.alerts("NEGATIVE", "NEGATIVE", "NEGATIVE", "NEGATIVE", "POSITIVE", "UNKNOWN"))
         self.assertEqual((read["verdict"], read["balance"]), ("BEARISH LEAN", "negative"))
-        self.assertIn("2 BEARISH", read["text"])
+        self.assertEqual(read["basis"], "MAJORITY_DIRECTION")
+        self.assertIn("4 BEARISH", read["text"])
         self.assertIn("1 BULLISH", read["text"])
-        self.assertIn("1 unassessed", read["text"])
+        self.assertIn("1 UNASSESSED", read["text"])
+        self.assertIn("of 6 non-social", read["text"])
         self.assertIn("not a forecast", read["text"])
-        self.assertEqual(model.direction_read(self.alerts("POSITIVE", "NEGATIVE"))["verdict"], "MIXED")
-        self.assertEqual(model.direction_read(self.alerts("POSITIVE", "UNKNOWN"))["verdict"], "BULLISH LEAN")
+        # Each tally is stated apart: a mixed story is neither neutral nor an unassessed one.
+        spread = model.direction_read(self.alerts("POSITIVE", "POSITIVE", "NEGATIVE", "NEGATIVE", "MIXED",
+                                                  "NEUTRAL", "UNKNOWN"))["counts"]
+        self.assertEqual((spread["bullish"], spread["bearish"], spread["mixed"], spread["neutral"],
+                          spread["unassessed"]), (2, 2, 1, 1, 1))
+        self.assertEqual(model.direction_read(self.alerts("POSITIVE", "POSITIVE", "POSITIVE", "NEGATIVE",
+                                                          "NEGATIVE", "NEGATIVE", "MIXED"))["verdict"], "MIXED")
+        self.assertEqual(model.direction_read(self.alerts("POSITIVE", "POSITIVE", "POSITIVE", "POSITIVE",
+                                                          "NEGATIVE", "NEUTRAL"))["verdict"], "BULLISH LEAN")
+
+    def test_one_classified_story_cannot_produce_a_lean(self):
+        # Measured on the 2026-12-14 brief: 1 bearish story out of 118 printed "BEARISH LEAN".
+        read = model.direction_read(self.alerts(*(["UNKNOWN"] * 117 + ["NEGATIVE"])))
+        self.assertEqual(read["verdict"], "INCONCLUSIVE")
+        self.assertEqual(read["basis"], "TOO_FEW_CLASSIFIED")
+        self.assertIn("1 BEARISH", read["text"])
+        self.assertIn("118 non-social", read["text"])
+        self.assertNotIn("BEARISH LEAN", read["text"])
+
+    def test_the_floor_is_an_owner_setting(self):
+        feed = self.alerts("NEGATIVE", "NEGATIVE", "POSITIVE")
+        feed["events"] = {"options": {"direction_min_classified": 2}}
+        self.assertEqual(model.direction_read(feed)["verdict"], "BEARISH LEAN")
+        feed["events"]["options"]["direction_min_classified"] = 5
+        self.assertEqual(model.direction_read(feed)["verdict"], "INCONCLUSIVE")
 
     def test_a_quiet_scan_is_not_reported_as_bearish(self):
         read = model.direction_read(self.alerts("UNKNOWN", "MIXED", "NEUTRAL", social=2))
-        self.assertEqual(read["verdict"], "NO CLASSIFIED DIRECTION")
+        self.assertEqual(read["verdict"], "INCONCLUSIVE")
+        self.assertEqual(read["basis"], "NO_ONE_WAY_CLASSIFIED")
         self.assertEqual(read["balance"], "neutral")
         self.assertIn("not a bearish signal", read["text"])
-        self.assertIn("3 non-social stories", read["text"])
+        self.assertIn("3 non-social", read["text"])
+        self.assertIn("1 MIXED", read["text"])
 
     def test_the_header_line_reaches_the_sheet_and_the_links_message(self):
-        feed = self.alerts("NEGATIVE", "NEGATIVE", "POSITIVE")
+        evs = [link_event("eeeeeeee5555")]
+        feed = self.alerts("NEGATIVE", "NEGATIVE", "NEGATIVE", "NEGATIVE", "POSITIVE")
+        feed["events"] = {"events": evs, "options": {}}
         direction = model.direction_read(feed)
-        meta = {"is_fixture": False, "up": 1, "down": 2, "denominator": 3, "summary_line": "3 new events",
+        meta = {"is_fixture": False, "up": 1, "down": 4, "denominator": 5, "summary_line": "3 new developments",
                 "notes": [], "stamp": ["14 Dec 2026 12:00 SGT"], "footer": ["INFORMATION ONLY"], "direction": direction}
         markup = web.sheet_html([], meta)
         self.assertIn("BEARISH LEAN", markup)
         self.assertIn('color:#FB7185', markup)
-        self.assertIn("3 new events", markup)
-        joined = "\n".join(events.links_messages(feed, [link_event("eeeeeeee5555")], NOW))
+        self.assertIn("3 new developments", markup)
+        joined = "\n".join(events.links_messages(feed, carded(evs), NOW))
         self.assertIn("DIRECTION · BEARISH LEAN", joined)
 
     def test_a_hostile_verdict_cannot_reach_the_markup(self):
@@ -361,7 +421,9 @@ class DirectionReadTests(unittest.TestCase):
         self.assertIn("&lt;b&gt;x&lt;/b&gt;", markup)
 
     def test_the_pillow_header_carries_the_same_read(self):
-        feed = fixture(3)
+        feed = fixture(9)
+        read = model.direction_read(feed)
+        self.assertEqual(read["verdict"], "MIXED")
         feed["briefing"] = synthesis(feed, (0, 1))
         result = render.render_feed(feed, Path(self.enterContext(tempfile.TemporaryDirectory())),
                                     render_options={"engine": "pillow"})
@@ -370,7 +432,7 @@ class DirectionReadTests(unittest.TestCase):
     def test_the_verdict_row_sits_inside_each_card(self):
         card = {"direction": "NEGATIVE", "tickers": ["$NVDA"], "headline": "head", "impact": "why",
                 "source": "CNBC · 10 Dec 21:00 SGT", "badge": None, "accent": None,
-                "direction_line": render._direction_statement("NEGATIVE", social=False)}
+                "direction_line": render._direction_statement("NEGATIVE", social=False, explained=False)}
         markup = web.sheet_html([card], {"is_fixture": False, "up": 0, "down": 1, "denominator": 1,
                                          "summary_line": "1 new event", "notes": [], "stamp": [""], "footer": [""]})
         self.assertIn('<span class="lb">DIRECTION</span><b style="color:#F43F5E">▼ BEARISH — '
@@ -381,8 +443,10 @@ class DirectionReadTests(unittest.TestCase):
         self.assertNotIn("<script>", escaped)
         self.assertIn("&lt;/b&gt;&lt;script&gt;", escaped)
         self.assertIn("● WATCH — the captured claim does not support a price direction",
-                      render._direction_statement("UNKNOWN", social=False))
-        self.assertIn("classified, not verified", render._direction_statement("POSITIVE", social=True))
+                      render._direction_statement("UNKNOWN", social=False, explained=False))
+        self.assertIn("● WATCH — no direction supported",
+                      render._direction_statement("UNKNOWN", social=False, explained=True))
+        self.assertIn("classified, not verified", render._direction_statement("POSITIVE", social=True, explained=False))
 
     def test_the_pillow_card_row_names_the_basis_not_a_forecast(self):
         feed = fixture(3)
